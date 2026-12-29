@@ -2,14 +2,14 @@
 
 a = Analysis(
     ['chest_runner.py'],
-    pathex=[],
+    pathex=['.'],
     binaries=[],
     datas=[
         ('plans/plan_100_all47.json', 'plans'),
         ('plans/plan_101_all50.json', 'plans'),
         ('plans/plan_200_all3.json', 'plans'),
     ],
-    hiddenimports=[],
+    hiddenimports=['navmesh_bridge', 'numpy'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

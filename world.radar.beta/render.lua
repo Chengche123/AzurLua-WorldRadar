@@ -236,10 +236,10 @@ local state = {
   alwaysShowPriority = true,
   showChestDaily = true,
   showChestMimic = true,
-  showChestHoly = true,
-  showChestGold = true,
-  showChestIron = true,
-  showChestWood = true,
+  showChestHoly = false,
+  showChestGold = false,
+  showChestIron = false,
+  showChestWood = false,
   showDynEggR4 = true,
   showDynEggRare = true,
   showDynEggElem = true,
@@ -253,7 +253,7 @@ local state = {
   showElemGuang = true,
   showElemAn = true,
   showDynEggNormal = false,
-  showFixedEggRare = true,
+  showFixedEggRare = false,
   showFixedEggNormal = false,
   routeEnabled = true,
   routeIncludeDaily = true,
@@ -564,8 +564,8 @@ end
 local function isRouteEligible(it)
   local cat = it.cat
   if cat == 'chest_daily' or cat == 'chest_mimic' then return state.routeIncludeDaily
-  elseif it.kind == 'dyn_egg' or it.kind == 'fixed_egg' then return state.routeIncludeEggs
-  elseif it.kind == 'chest' then return state.routeIncludePerm
+  elseif it.kind == 'dyn_egg' then return state.routeIncludeEggs
+  elseif it.kind == 'chest' or it.kind == 'fixed_egg' then return state.routeIncludePerm
   end
   return false
 end
@@ -2056,10 +2056,10 @@ function state.configure(cfg)
   state.alwaysShowPriority = cfg.alwaysShowPriority ~= false
   state.showChestDaily     = cfg.showChestDaily ~= false
   state.showChestMimic     = cfg.showChestMimic ~= false
-  state.showChestHoly      = cfg.showChestHoly ~= false
-  state.showChestGold      = cfg.showChestGold ~= false
-  state.showChestIron      = cfg.showChestIron ~= false
-  state.showChestWood      = cfg.showChestWood ~= false
+  state.showChestHoly      = cfg.showChestHoly == true
+  state.showChestGold      = cfg.showChestGold == true
+  state.showChestIron      = cfg.showChestIron == true
+  state.showChestWood      = cfg.showChestWood == true
   state.showDynEggR4       = cfg.showDynEggR4 ~= false
   state.showDynEggRare     = cfg.showDynEggRare ~= false
   state.showDynEggElem     = cfg.showDynEggElem ~= false
@@ -2073,7 +2073,7 @@ function state.configure(cfg)
   state.showElemGuang      = cfg.showElemGuang ~= false
   state.showElemAn         = cfg.showElemAn ~= false
   state.showDynEggNormal   = cfg.showDynEggNormal == true
-  state.showFixedEggRare   = cfg.showFixedEggRare ~= false
+  state.showFixedEggRare   = cfg.showFixedEggRare == true
   state.showFixedEggNormal = cfg.showFixedEggNormal == true
   state.routeEnabled       = cfg.routeEnabled ~= false
   state.routeIncludeDaily  = cfg.routeIncludeDaily ~= false

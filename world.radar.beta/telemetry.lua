@@ -44,6 +44,461 @@ local function ray_bucket(ox, oy, oz, dx, dy, dz)
     return 35.0
 end
 
+-- ============================================================================
+-- 3D Voxel Find-Sky / Point Pathfinder (v1.2.2)
+-- Supports:
+--   mode="sky"   : BFS from start (player under roof OR chest inside cave) to open sky
+--   mode="point" : Weighted A* from start to target (e.g. ground-only stairs/buildings)
+-- Incremental per-tick expansion (up to 90 nodes/tick) -> zero FPS stutter.
+-- ============================================================================
+local _NAV_REQ_PATH = _NAV_STATE_DIR .. "\\nav_req.txt"
+local _NAV_RES_PATH = _NAV_STATE_DIR .. "\\nav_res.json"
+local navLastReqId = ""
+local navJob = nil
+local navPollTick = 0
+
+local function navIsSkyOpen(x, y, z, skyH)
+    if blocked(x, y, z, x, y + skyH, z) then return false end
+    local okCnt = 0
+    local offs = {{1.8, 0}, {-1.8, 0}, {0, 1.8}, {0, -1.8}}
+    for i = 1, 4 do
+        local ox, oz = offs[i][1], offs[i][2]
+        if (not blocked(x, y, z, x + ox, y, z + oz)) and (not blocked(x + ox, y, z + oz, x + ox, y + skyH, z + oz)) then
+            okCnt = okCnt + 1
+            if okCnt >= 2 then return true end
+        end
+    end
+    return false
+end
+
+local function navHasClearance(x, y, z, r)
+    if blocked(x - r, y, z, x + r, y, z) then return false end
+    if blocked(x, y, z - r, x, y, z + r) then return false end
+    return true
+end
+
+local function navFindFloorY(x, refFloorY, z)
+    local topY = refFloorY + 1.55
+    local botY = refFloorY - 2.00
+    if not blocked(x, topY, z, x, botY, z) then return nil end
+    local hi, lo = topY, botY
+    for _ = 1, 5 do
+        local mid = (hi + lo) * 0.5
+        if blocked(x, hi, z, x, mid, z) then
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    local fy = (hi + lo) * 0.5
+    if fy > refFloorY + 1.45 or fy < refFloorY - 1.85 then return nil end
+    if blocked(x, fy + 0.35, z, x, fy + 1.45, z) then return nil end
+    return fy
+end
+
+local function navCanStep(ax, ay, az, bx, by, bz, groundOnly)
+    if blocked(ax, ay, az, bx, by, bz) then return false end
+    if groundOnly then
+        if not blocked(bx, by, bz, bx, by - 3.2, bz) then return false end
+        if blocked(ax, ay + 0.7, az, bx, by + 0.7, bz) then return false end
+        return true
+    else
+        if blocked(ax, ay + 0.8, az, bx, by + 0.8, bz) then return false end
+        if not navHasClearance(bx, by, bz, 0.85) then return false end
+        return true
+    end
+end
+
+local function navWriteResult(reqId, status, mode, nodes, pts)
+    local pParts = {}
+    if pts then
+        for i = 1, #pts do
+            local p = pts[i]
+            pParts[#pParts + 1] = string.format("[%.2f,%.2f,%.2f]", p[1], p[2], p[3])
+        end
+    end
+    local js = string.format(
+        '{"reqId":"%s","status":"%s","mode":"%s","nodes":%d,"pts":[%s]}',
+        tostring(reqId), tostring(status), tostring(mode), tonumber(nodes) or 0, table.concat(pParts, ",")
+    )
+    pcall(function() File.WriteAllText(_NAV_RES_PATH, js) end)
+end
+
+local function navSimplifyPath(rawPts, groundOnly)
+    if #rawPts <= 2 then return rawPts end
+    local out = { rawPts[1] }
+    local i = 1
+    while i < #rawPts do
+        local bestJ = i + 1
+        local a = rawPts[i]
+        for j = #rawPts, i + 2, -1 do
+            local b = rawPts[j]
+            local dx, dy, dz = b[1] - a[1], b[2] - a[2], b[3] - a[3]
+            local d = math.sqrt(dx*dx + dy*dy + dz*dz)
+            if d <= 32.0 then
+                local clear = (not blocked(a[1], a[2], a[3], b[1], b[2], b[3]))
+                if clear and (not groundOnly) then
+                    clear = (not blocked(a[1], a[2] + 0.8, a[3], b[1], b[2] + 0.8, b[3]))
+                end
+                if clear and groundOnly then
+                    -- Ensure straight ground shortcut stays on continuous walkable floor without cutting across ledges/railings
+                    if d > 10.0 or math.abs(dy) > 1.2 then
+                        clear = false
+                    else
+                        local steps = math.max(2, math.ceil(d / 2.0))
+                        local prevFy = a[2] - 1.1
+                        for s = 1, steps - 1 do
+                            local frac = s / steps
+                            local mx = a[1] + dx * frac
+                            local mz = a[3] + dz * frac
+                            local mfy = navFindFloorY(mx, prevFy, mz)
+                            if (not mfy) or math.abs(mfy - prevFy) > 0.85 then
+                                clear = false
+                                break
+                            end
+                            prevFy = mfy
+                        end
+                        if clear then
+                            if blocked(a[1], a[2] - 0.55, a[3], b[1], b[2] - 0.55, b[3]) then clear = false end
+                            if clear and blocked(a[1], a[2] + 0.35, a[3], b[1], b[2] + 0.35, b[3]) then clear = false end
+                        end
+                    end
+                end
+                if clear then
+                    bestJ = j
+                    break
+                end
+            end
+        end
+        out[#out + 1] = rawPts[bestJ]
+        i = bestJ
+    end
+    return out
+end
+
+local function navHeapPush(h, node)
+    h[#h + 1] = node
+    local i = #h
+    while i > 1 do
+        local p = math.floor(i / 2)
+        if h[p].f <= h[i].f then break end
+        h[p], h[i] = h[i], h[p]
+        i = p
+    end
+end
+
+local function navHeapPop(h)
+    local n = #h
+    if n == 0 then return nil end
+    local top = h[1]
+    h[1] = h[n]
+    h[n] = nil
+    n = n - 1
+    local i = 1
+    while true do
+        local l, r = i * 2, i * 2 + 1
+        local sm = i
+        if l <= n and h[l].f < h[sm].f then sm = l end
+        if r <= n and h[r].f < h[sm].f then sm = r end
+        if sm == i then break end
+        h[i], h[sm] = h[sm], h[i]
+        i = sm
+    end
+    return top
+end
+
+local NAV_DIRS_FLY = {
+    {1,0,0}, {-1,0,0}, {0,0,1}, {0,0,-1},
+    {1,0,1}, {1,0,-1}, {-1,0,1}, {-1,0,-1},
+    {0,1,0}, {1,1,0}, {-1,1,0}, {0,1,1}, {0,1,-1},
+    {0,-1,0}, {1,-1,0}, {-1,-1,0}, {0,-1,1}, {0,-1,-1},
+}
+
+local NAV_DIRS_GND = {
+    {1,0,0}, {-1,0,0}, {0,0,1}, {0,0,-1},
+    {1,0,1}, {1,0,-1}, {-1,0,1}, {-1,0,-1},
+}
+
+local function navStartJob(reqId, mode, sx, sy, sz, tx, ty, tz, step, maxNodes, skyH, groundOnly)
+    if mode == "pocket" then
+        -- v1.3.0: Time-sliced radial open-sky pocket entrance scan (avoids single-frame raycast spike)
+        local cands = {}
+        local radii = {4.5, 6.5, 9.0, 12.5}
+        for _, r in ipairs(radii) do
+            for deg = 0, 340, 20 do
+                cands[#cands + 1] = { r = r, deg = deg }
+            end
+        end
+        navJob = {
+            reqId = reqId, mode = "pocket",
+            sx = sx, sy = sy, sz = sz, skyH = skyH,
+            cands = cands, idx = 1, scanned = 0,
+            bestPt = nil, bestScore = 1e9,
+        }
+        return
+    end
+    if mode == "sky" and navIsSkyOpen(sx, sy, sz, skyH) then
+        navWriteResult(reqId, "already_sky", mode, 0, {{sx, sy, sz}})
+        navJob = nil
+        return
+    end
+    -- Seed slightly offset if start hugs a chest/wall
+    local seedX, seedY, seedZ = sx, sy, sz
+    local startFloor = sy - 1.1
+    local targetFloor = ty - 1.1
+    if groundOnly then
+        startFloor = navFindFloorY(sx, sy - 1.1, sz) or (sy - 1.1)
+        targetFloor = navFindFloorY(tx, ty - 1.1, tz) or (ty - 1.1)
+        seedY = startFloor + 1.1
+    elseif not navHasClearance(seedX, seedY, seedZ, 0.7) then
+        local cands = {{0, 1.2, 0}, {1.4, 0.6, 0}, {-1.4, 0.6, 0}, {0, 0.6, 1.4}, {0, 0.6, -1.4}, {0, 2.2, 0}}
+        for i = 1, #cands do
+            local cx, cy, cz = sx + cands[i][1], sy + cands[i][2], sz + cands[i][3]
+            if (not blocked(sx, sy, sz, cx, cy, cz)) and navHasClearance(cx, cy, cz, 0.7) then
+                seedX, seedY, seedZ = cx, cy, cz
+                break
+            end
+        end
+    end
+    local job = {
+        reqId = reqId, mode = mode,
+        sx = sx, sy = sy, sz = sz,
+        seedX = seedX, seedY = seedY, seedZ = seedZ,
+        tx = tx, ty = ty, tz = tz,
+        targetFloor = targetFloor,
+        step = step, maxNodes = maxNodes, skyH = skyH,
+        groundOnly = groundOnly,
+        visited = {},
+        expanded = 0,
+        q = {}, qHead = 1, qTail = 0,
+        heap = {},
+    }
+    local rootIy = groundOnly and math.floor(startFloor / 1.8 + 0.5) or 0
+    local root = { ix = 0, iy = rootIy, iz = 0, x = seedX, y = seedY, z = seedZ, floorY = startFloor, g = 0, f = 0, parent = nil }
+    job.visited["0," .. rootIy .. ",0"] = true
+    if mode == "point" then
+        local dx, dy, dz = tx - seedX, ty - seedY, tz - seedZ
+        root.f = math.sqrt(dx*dx + dy*dy + dz*dz) * 1.35
+        navHeapPush(job.heap, root)
+    else
+        job.qTail = 1
+        job.q[1] = root
+    end
+    navJob = job
+end
+
+local function navStepJob()
+    navPollTick = navPollTick + 1
+    if navPollTick >= 2 then
+        navPollTick = 0
+        pcall(function()
+            if File.Exists(_NAV_REQ_PATH) then
+                local s = File.ReadAllText(_NAV_REQ_PATH)
+                if s and s ~= "" then
+                    local parts = {}
+                    for tok in s:gmatch("[^,]+") do parts[#parts + 1] = tok end
+                    local rid = parts[1] or ""
+                    if rid ~= "" and rid ~= navLastReqId then
+                        navLastReqId = rid
+                        local mode = parts[2] or "sky"
+                        local sx, sy, sz = tonumber(parts[3]), tonumber(parts[4]), tonumber(parts[5])
+                        local tx, ty, tz = tonumber(parts[6]) or 0, tonumber(parts[7]) or 0, tonumber(parts[8]) or 0
+                        local step = math.max(1.2, math.min(6.0, tonumber(parts[9]) or 3.5))
+                        local maxN = math.max(80, math.min(3500, tonumber(parts[10]) or 800))
+                        local skyH = math.max(20.0, math.min(90.0, tonumber(parts[11]) or 55.0))
+                        local gnd = (tonumber(parts[12]) or 0) ~= 0
+                        if sx and sy and sz then
+                            navStartJob(rid, mode, sx, sy, sz, tx, ty, tz, step, maxN, skyH, gnd)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    if not navJob then return end
+    local job = navJob
+    if job.mode == "pocket" then
+        local budget = 12
+        local doneRing = false
+        while budget > 0 and job.idx <= #job.cands do
+            local c = job.cands[job.idx]
+            job.idx = job.idx + 1
+            job.scanned = job.scanned + 1
+            budget = budget - 1
+            local rad = math.rad(c.deg)
+            local px = job.sx + c.r * math.sin(rad)
+            local pz = job.sz + c.r * math.cos(rad)
+            local fy = navFindFloorY(px, job.sy - 1.1, pz)
+            if fy and fy >= (job.sy - 5.5) and fy <= (job.sy + 2.5) then
+                local py = fy + 1.4
+                if navIsSkyOpen(px, py, pz, job.skyH) and navHasClearance(px, py, pz, 0.7) then
+                    local direct = not blocked(px, py, pz, job.sx, job.sy, job.sz)
+                    local score = c.r + math.abs(py - job.sy) * 0.8 + (direct and 0 or 6.0)
+                    if score < job.bestScore then
+                        job.bestScore = score
+                        job.bestPt = {px, py + 0.8, pz}
+                    end
+                end
+            end
+            local nxt = job.cands[job.idx]
+            if (not nxt or nxt.r > c.r) and job.bestPt and job.bestScore <= c.r + 3.0 then
+                doneRing = true
+                break
+            end
+        end
+        if doneRing or job.idx > #job.cands then
+            if job.bestPt then
+                navWriteResult(job.reqId, "ok", "pocket", job.scanned, {{job.sx, job.sy, job.sz}, job.bestPt})
+            else
+                navWriteResult(job.reqId, "failed", "pocket", job.scanned, {})
+            end
+            navJob = nil
+        end
+        return
+    end
+    local dirs = job.groundOnly and NAV_DIRS_GND or NAV_DIRS_FLY
+    local budget = 90
+    local foundNode = nil
+    while budget > 0 and job.expanded < job.maxNodes do
+        local cur = nil
+        if job.mode == "point" then
+            cur = navHeapPop(job.heap)
+        else
+            if job.qHead <= job.qTail then
+                cur = job.q[job.qHead]
+                job.q[job.qHead] = nil
+                job.qHead = job.qHead + 1
+            end
+        end
+        if not cur then break end
+        budget = budget - 1
+        job.expanded = job.expanded + 1
+
+        if job.mode == "sky" then
+            if job.expanded > 1 and navIsSkyOpen(cur.x, cur.y, cur.z, job.skyH) then
+                foundNode = cur
+                break
+            end
+        elseif job.mode == "point" then
+            local dx, dy, dz = job.tx - cur.x, job.ty - cur.y, job.tz - cur.z
+            local d = math.sqrt(dx*dx + dy*dy + dz*dz)
+            if job.groundOnly then
+                local dh = math.sqrt(dx*dx + dz*dz)
+                if dh <= job.step * 1.6 and math.abs(cur.floorY - job.targetFloor) <= 1.25 and (not blocked(cur.x, cur.floorY + 0.65, cur.z, job.tx, job.targetFloor + 0.65, job.tz)) then
+                    foundNode = cur
+                    break
+                end
+            else
+                if d <= job.step * 1.5 and (not blocked(cur.x, cur.y, cur.z, job.tx, job.ty, job.tz)) then
+                    foundNode = cur
+                    break
+                end
+            end
+        end
+
+        for i = 1, #dirs do
+            local d = dirs[i]
+            if job.groundOnly then
+                local nix, niz = cur.ix + d[1], cur.iz + d[3]
+                local nx = job.seedX + nix * job.step
+                local nz = job.seedZ + niz * job.step
+                local fy = navFindFloorY(nx, cur.floorY, nz)
+                if fy then
+                    local hd = job.step * ((d[1] ~= 0 and d[3] ~= 0) and 1.4142 or 1.0)
+                    local dfy = fy - cur.floorY
+                    -- Symmetric walkable stair slope (up to ~43.5 deg) so reverse-search paths are always climbable
+                    if math.abs(dfy) <= hd * 0.95 then
+                        local niy = math.floor(fy / 1.8 + 0.5)
+                        local key = nix .. "," .. niy .. "," .. niz
+                        if not job.visited[key] then
+                            local mfy = navFindFloorY((cur.x + nx) * 0.5, (cur.floorY + fy) * 0.5, (cur.z + nz) * 0.5)
+                            if mfy and math.abs(mfy - cur.floorY) <= 1.05 and math.abs(fy - mfy) <= 1.05 then
+                                if (not blocked(cur.x, cur.floorY + 0.55, cur.z, nx, fy + 0.55, nz)) and (not blocked(cur.x, cur.floorY + 1.35, cur.z, nx, fy + 1.35, nz)) then
+                                    job.visited[key] = true
+                                    local stepLen = math.sqrt(hd * hd + dfy * dfy)
+                                    local nxt = {
+                                        ix = nix, iy = niy, iz = niz,
+                                        x = nx, y = fy + 1.1, z = nz, floorY = fy,
+                                        g = cur.g + stepLen, f = 0, parent = cur,
+                                    }
+                                    if job.mode == "point" then
+                                        local hx, hy, hz = job.tx - nx, (job.targetFloor - fy) * 1.5, job.tz - nz
+                                        nxt.f = nxt.g + math.sqrt(hx*hx + hy*hy + hz*hz) * 1.25
+                                        navHeapPush(job.heap, nxt)
+                                    else
+                                        job.qTail = job.qTail + 1
+                                        job.q[job.qTail] = nxt
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                local nix, niy, niz = cur.ix + d[1], cur.iy + d[2], cur.iz + d[3]
+                local key = nix .. "," .. niy .. "," .. niz
+                if not job.visited[key] then
+                    local nx = job.seedX + nix * job.step
+                    local ny = job.seedY + niy * job.step
+                    local nz = job.seedZ + niz * job.step
+                    if navCanStep(cur.x, cur.y, cur.z, nx, ny, nz, false) then
+                        job.visited[key] = true
+                        local stepLen = job.step * math.sqrt(d[1]*d[1] + d[2]*d[2] + d[3]*d[3])
+                        local nxt = {
+                            ix = nix, iy = niy, iz = niz,
+                            x = nx, y = ny, z = nz,
+                            g = cur.g + stepLen, f = 0, parent = cur,
+                        }
+                        if job.mode == "point" then
+                            local hx, hy, hz = job.tx - nx, job.ty - ny, job.tz - nz
+                            nxt.f = nxt.g + math.sqrt(hx*hx + hy*hy + hz*hz) * 1.35
+                            navHeapPush(job.heap, nxt)
+                        else
+                            job.qTail = job.qTail + 1
+                            job.q[job.qTail] = nxt
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if foundNode then
+        local rev = {}
+        local p = foundNode
+        while p do
+            rev[#rev + 1] = { p.x, p.y, p.z }
+            p = p.parent
+        end
+        local rawPts = {}
+        rawPts[1] = { job.sx, job.sy, job.sz }
+        for i = #rev, 1, -1 do
+            rawPts[#rawPts + 1] = rev[i]
+        end
+        if job.mode == "sky" then
+            -- Add clean sky anchor above cave mouth so mount exits/enters with vertical margin
+            local lastP = rawPts[#rawPts]
+            rawPts[#rawPts + 1] = { lastP[1], lastP[2] + 12.0, lastP[3] }
+        elseif job.mode == "point" then
+            rawPts[#rawPts + 1] = { job.tx, job.ty, job.tz }
+        end
+        local simp = navSimplifyPath(rawPts, job.groundOnly)
+        navWriteResult(job.reqId, "ok", job.mode, job.expanded, simp)
+        navJob = nil
+    else
+        local empty
+        if job.mode == "point" then
+            empty = (#job.heap == 0)
+        else
+            empty = (job.qHead > job.qTail)
+        end
+        if empty or job.expanded >= job.maxNodes then
+            navWriteResult(job.reqId, "failed", job.mode, job.expanded, {})
+            navJob = nil
+        end
+    end
+end
+
 local lastTargetStr = ""
 local gx, gy, gz = nil, nil, nil
 local tpX, tpZ = nil, nil
@@ -418,7 +873,7 @@ local function maybeExportLiveChests(wid)
         lastChestExportTick = 0
         lastChestExportWid = wid
         pcall(function()
-            local mr = rawget(_G, "__AZURLUA_MY_RADAR") or rawget(_G, "__AZURLUA_WORLD_RADAR_BETA")
+            local mr = rawget(_G, "__AZURLUA_WORLD_RADAR_BETA")
             if not (mr and mr.worldItems) then return end
             local rows = {}
             local eggRows = {}
@@ -447,8 +902,13 @@ local function maybeExportLiveChests(wid)
                     )
                 end
             end
-            File.WriteAllText(_NAV_STATE_DIR .. "\\live_daily_chests.json", '{"worldId":' .. tostring(wid) .. ',"items":[' .. table.concat(rows, ",") .. ']}')
-            File.WriteAllText(_NAV_STATE_DIR .. "\\live_eggs.json", '{"worldId":' .. tostring(wid) .. ',"items":[' .. table.concat(eggRows, ",") .. ']}')
+            local meta = string.format(
+                '"src":"world_radar_beta","total":%d,"dailyCount":%d,"mimicCount":%d,"dynEggCount":%d',
+                #mr.worldItems, tonumber(mr.dailyChestCount) or 0,
+                tonumber(mr.mimicCount) or 0, tonumber(mr.dynEggCount) or 0
+            )
+            File.WriteAllText(_NAV_STATE_DIR .. "\\live_daily_chests.json", '{"worldId":' .. tostring(wid) .. ',' .. meta .. ',"items":[' .. table.concat(rows, ",") .. ']}')
+            File.WriteAllText(_NAV_STATE_DIR .. "\\live_eggs.json", '{"worldId":' .. tostring(wid) .. ',' .. meta .. ',"items":[' .. table.concat(eggRows, ",") .. ']}')
         end)
     end
 end
@@ -460,6 +920,7 @@ local mountWheelTick = 0
 local function readMountInfo(sw, sh)
     local eqSlot = 0
     local wheelOpen = false
+    local satiety = -1
     local slotParts = {}
     pcall(function()
         if L_MountStore and L_MountStore.getEquipMountId and L_MountStore.getMountMap then
@@ -471,6 +932,18 @@ local function readMountInfo(sw, sh)
                         eqSlot = tonumber(k) or 0
                         break
                     end
+                end
+            end
+            -- v1.3.0: Best-effort read of active mount satiety (returns -1 if API absent)
+            if eqId and L_PetStore and L_PetStore.getPetItem then
+                local okP, pet = pcall(function() return L_PetStore:getPetItem(eqId) end)
+                if okP and pet then
+                    local okS, sv = pcall(function()
+                        if pet.getSatiety then return pet:getSatiety() end
+                        if pet.satiety ~= nil then return pet.satiety end
+                        return nil
+                    end)
+                    if okS and type(sv) == "number" then satiety = sv end
                 end
             end
         end
@@ -505,8 +978,8 @@ local function readMountInfo(sw, sh)
             end
         end
     end)
-    return string.format('{"slot":%d,"wheelOpen":%s,"slots":[%s]}',
-        eqSlot, wheelOpen and "true" or "false", table.concat(slotParts, ","))
+    return string.format('{"slot":%d,"satiety":%.1f,"wheelOpen":%s,"slots":[%s]}',
+        eqSlot, satiety, wheelOpen and "true" or "false", table.concat(slotParts, ","))
 end
 
 rawset(_G, "__NAV_TELEM_STEP", function()
@@ -583,9 +1056,12 @@ rawset(_G, "__NAV_TELEM_STEP", function()
     local interactJson = bmOpen and '{"count":0,"selected":"","items":[]}' or readInteractiveInfo()
     local mountJson = readMountInfo(sw, sh)
 
-    local rF, rFL, rFR, rUP, rDN = 35, 35, 35, 35, 35
+    local rF, rFL, rFR, rUP, rDN, rFDN = 35, 35, 35, 35, 35, 35
     local losClear = false
+    local playerSkyClear = true
+    local goalSkyClear = true
     if not bmOpen then
+        pcall(navStepJob)
         local oy = py + 1.5
         local flx, flz = fx*0.7071 - fz*0.7071, fz*0.7071 + fx*0.7071
         local frx, frz = fx*0.7071 + fz*0.7071, fz*0.7071 - fx*0.7071
@@ -594,6 +1070,9 @@ rawset(_G, "__NAV_TELEM_STEP", function()
         rFR = ray_bucket(px, oy, pz, frx, 0, frz)
         rUP = ray_bucket(px, oy, pz, 0, 1, 0)
         rDN = ray_bucket(px, oy, pz, 0, -1, 0)
+        -- v1.3.0: Forward ground drop probe (2.5m ahead downward) for bridge/cliff edge safety
+        rFDN = ray_bucket(px + fx * 2.5, oy, pz + fz * 2.5, 0, -1, 0)
+        playerSkyClear = not blocked(px, oy + 0.3, pz, px, oy + 55.0, pz)
         if gx and gy and gz then
             local dx, dy, dz = gx - px, (gy + 1.5) - oy, gz - pz
             local d = math.sqrt(dx*dx + dy*dy + dz*dz)
@@ -601,6 +1080,9 @@ rawset(_G, "__NAV_TELEM_STEP", function()
             else
                 local s = (d - 2.0) / d
                 losClear = not blocked(px, oy, pz, px + dx*s, oy + dy*s, pz + dz*s)
+            end
+            if d <= 140.0 then
+                goalSkyClear = not blocked(gx, gy + 1.8, gz, gx, gy + 55.0, gz)
             end
         end
     end
@@ -641,14 +1123,15 @@ rawset(_G, "__NAV_TELEM_STEP", function()
     end)
 
     return string.format(
-        '{"worldId":%d,"hasHero":%s,"mounted":%s,"flying":%s,"gliding":%s,"inBattle":%s,"checkBattle":%s,"canMount":%s,"inGameplay":%s,"cursorVis":%s,"uiPopup":%s,"uiPages":"%s","uiDebug":"%s","x":%.2f,"y":%.2f,"z":%.2f,"yaw":%.1f,"pitch":%.1f,"losClear":%s,"rays":{"F":%.1f,"FL":%.1f,"FR":%.1f,"UP":%.1f,"DN":%.1f},"bigmap":{"open":%s,"sw":%d,"sh":%d,"tp_x":%.1f,"tp_y":%.1f,"btn_x":%.1f,"btn_y":%.1f,"pop_x":%.1f,"pop_y":%.1f,"title":"%s","wb_x":%.1f,"wb_y":%.1f,"wm_open":%s,"domains":%s},"interact":%s,"mount":%s}',
+        '{"worldId":%d,"hasHero":%s,"mounted":%s,"flying":%s,"gliding":%s,"inBattle":%s,"checkBattle":%s,"canMount":%s,"inGameplay":%s,"cursorVis":%s,"uiPopup":%s,"uiPages":"%s","uiDebug":"%s","x":%.2f,"y":%.2f,"z":%.2f,"yaw":%.1f,"pitch":%.1f,"losClear":%s,"playerSkyClear":%s,"goalSkyClear":%s,"rays":{"F":%.1f,"FL":%.1f,"FR":%.1f,"UP":%.1f,"DN":%.1f,"FDN":%.1f},"bigmap":{"open":%s,"sw":%d,"sh":%d,"tp_x":%.1f,"tp_y":%.1f,"btn_x":%.1f,"btn_y":%.1f,"pop_x":%.1f,"pop_y":%.1f,"title":"%s","wb_x":%.1f,"wb_y":%.1f,"wm_open":%s,"domains":%s},"interact":%s,"mount":%s}',
         wid, hasHero and "true" or "false",
         mounted and "true" or "false", flying and "true" or "false", gliding and "true" or "false",
         inBattle and "true" or "false", checkBattle and "true" or "false", canMount and "true" or "false",
         inGameplay and "true" or "false", cursorVis and "true" or "false", uiPopup and "true" or "false",
         jsonEsc(uiPages), jsonEsc(uiDebug),
         px, py, pz, yaw, pitch, losClear and "true" or "false",
-        rF, rFL, rFR, rUP, rDN,
+        playerSkyClear and "true" or "false", goalSkyClear and "true" or "false",
+        rF, rFL, rFR, rUP, rDN, rFDN,
         bmOpen and "true" or "false", sw, sh, tsx, tsy, bsx, bsy, popx, popy,
         jsonEsc(bmTitle), wbx, wby, wmOpen and "true" or "false", domainsJson,
         interactJson,

@@ -38,7 +38,7 @@
       "options": [
         {
           "value": "daily_and_eggs",
-          "label": "日常箱/怪 + 已开奇波蛋"
+          "label": "仅刷新点位（日常箱/怪 + 已开随机蛋）"
         },
         {
           "value": "daily_only",
@@ -46,11 +46,11 @@
         },
         {
           "value": "eggs_only",
-          "label": "仅已开奇波蛋"
+          "label": "仅已开随机奇波蛋"
         },
         {
           "value": "all",
-          "label": "全部已开点位（含永久箱）"
+          "label": "全部已开点位（含一次性箱/固定蛋）"
         }
       ]
     },
@@ -67,78 +67,78 @@
     {
       "key": "show_chest_daily",
       "type": "checkbox",
-      "label": "日常真宝箱（每日 04:00）",
-      "group": "宝箱筛选",
+      "label": "日常真宝箱（每日 04:00 刷新）",
+      "group": "会刷新点位 · 宝箱（每日 04:00）",
       "default": true
     },
     {
       "key": "show_chest_mimic",
       "type": "checkbox",
-      "label": "日常宝箱怪",
-      "group": "宝箱筛选",
-      "default": true
-    },
-    {
-      "key": "show_chest_holy",
-      "type": "checkbox",
-      "label": "神圣 / 暗黑宝箱",
-      "group": "宝箱筛选",
-      "default": true
-    },
-    {
-      "key": "show_chest_gold",
-      "type": "checkbox",
-      "label": "金质宝箱",
-      "group": "宝箱筛选",
-      "default": true
-    },
-    {
-      "key": "show_chest_iron",
-      "type": "checkbox",
-      "label": "铁质 / 银质宝箱",
-      "group": "宝箱筛选",
-      "default": true
-    },
-    {
-      "key": "show_chest_wood",
-      "type": "checkbox",
-      "label": "木质宝箱",
-      "group": "宝箱筛选",
+      "label": "日常宝箱怪（每日 04:00 刷新）",
+      "group": "会刷新点位 · 宝箱（每日 04:00）",
       "default": true
     },
     {
       "key": "show_dyn_egg_r4",
       "type": "checkbox",
-      "label": "随机 · 珍贵(R4)蛋（灼华/炽炎/宝蓝/绒雪/风翼/雷光）",
-      "group": "奇波蛋筛选",
+      "label": "随机 · 珍贵(R4)蛋（3天刷新）",
+      "group": "会刷新点位 · 随机奇波蛋（3天周期）",
       "default": true
     },
     {
       "key": "show_dyn_egg_rare",
       "type": "checkbox",
-      "label": "随机 · 稀有蛋（恩赞/丰壤稀有）",
-      "group": "奇波蛋筛选",
+      "label": "随机 · 稀有蛋（3天刷新）",
+      "group": "会刷新点位 · 随机奇波蛋（3天周期）",
       "default": true
     },
     {
       "key": "show_dyn_egg_normal",
       "type": "checkbox",
-      "label": "随机 · 普通奇波蛋",
-      "group": "奇波蛋筛选",
+      "label": "随机 · 普通奇波蛋（3天刷新）",
+      "group": "会刷新点位 · 随机奇波蛋（3天周期）",
+      "default": false
+    },
+    {
+      "key": "show_chest_holy",
+      "type": "checkbox",
+      "label": "神圣 / 暗黑宝箱（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
+      "default": false
+    },
+    {
+      "key": "show_chest_gold",
+      "type": "checkbox",
+      "label": "金质宝箱（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
+      "default": false
+    },
+    {
+      "key": "show_chest_iron",
+      "type": "checkbox",
+      "label": "铁质 / 银质宝箱（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
+      "default": false
+    },
+    {
+      "key": "show_chest_wood",
+      "type": "checkbox",
+      "label": "木质宝箱（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
       "default": false
     },
     {
       "key": "show_fixed_egg_rare",
       "type": "checkbox",
-      "label": "固定 · 稀有/特殊固定蛋",
-      "group": "奇波蛋筛选",
-      "default": true
+      "label": "固定 · 稀有/特殊蛋（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
+      "default": false
     },
     {
       "key": "show_fixed_egg_normal",
       "type": "checkbox",
-      "label": "固定 · 普通品种蛋",
-      "group": "奇波蛋筛选",
+      "label": "固定 · 普通品种蛋（一次性，易误识别，建议关闭）",
+      "group": "一次性 / 不刷新点位（易误识别，默认关闭）",
       "default": false
     },
     {

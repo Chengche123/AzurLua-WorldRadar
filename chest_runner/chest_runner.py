@@ -24,6 +24,20 @@ import sys
 import time
 import traceback
 
+try:
+    from navmesh_bridge import get_navmesh_bridge as _get_navmesh_bridge
+except Exception:
+    _get_navmesh_bridge = None
+
+
+def _get_navmesh():
+    if _get_navmesh_bridge is None:
+        return None
+    try:
+        return _get_navmesh_bridge()
+    except Exception:
+        return None
+
 IS_FROZEN = getattr(sys, "frozen", False)
 EXE_DIR = os.path.dirname(sys.executable) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
 BUNDLE_DIR = getattr(sys, "_MEIPASS", EXE_DIR)
@@ -32,6 +46,8 @@ _LOCAL_APP_DATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
 STATE_DIR = os.path.join(_LOCAL_APP_DATA, "AzurChestRunner", "state")
 TELEM_PATH = os.path.join(STATE_DIR, "telemetry.json")
 TARGET_TXT = os.path.join(STATE_DIR, "target.txt")
+NAV_REQ_TXT = os.path.join(STATE_DIR, "nav_req.txt")
+NAV_RES_JSON = os.path.join(STATE_DIR, "nav_res.json")
 ACTIVE_FLAG = os.path.join(STATE_DIR, "active.flag")
 LOG_DIR = os.path.join(EXE_DIR, "logs")
 LOG_PATH = os.path.join(STATE_DIR, "runner.log")
@@ -276,7 +292,11 @@ def load_plan_steps(plan_path, exclude_ids=None, radar_only=False, live_data=Non
             if cur_p is None:
                 nxt = rem.pop(0)
             else:
-                best_i = min(range(len(rem)), key=lambda i: math.dist(cur_p, tuple(rem[i]["xyz"])))
+                # Penalize steep upward climbs (ΔY > 0) so high-altitude spots are visited before valley bottoms
+                best_i = min(
+                    range(len(rem)),
+                    key=lambda i: math.dist(cur_p, tuple(rem[i]["xyz"])) + max(0.0, rem[i]["xyz"][1] - cur_p[1]) * 2.2,
+                )
                 nxt = rem.pop(best_i)
             ordered.append(nxt)
             cur_p = tuple(nxt["xyz"])
@@ -806,8 +826,102 @@ def write_target(content: str):
         log(f"[WARN] write_target failed after retries: {e} (prev={last_err})")
         return False
 
+_NAV_REQ_SEQ = 0
+
+def request_nav_path(mode, start_xyz, target_xyz=(0.0, 0.0, 0.0), step=3.5, max_nodes=850, sky_h=55.0, ground_only=False, wait_sec=2.4):
+    """Request Lua-side 3D voxel pathfinding (mode='sky' for cave exit/reverse-entry, mode='point' for ground A*)."""
+    global _NAV_REQ_SEQ
+    _NAV_REQ_SEQ += 1
+    req_id = f"{int(time.time() * 1000)}_{_NAV_REQ_SEQ}"
+    sx, sy, sz = start_xyz
+    tx, ty, tz = target_xyz
+    payload = f"{req_id},{mode},{sx:.2f},{sy:.2f},{sz:.2f},{tx:.2f},{ty:.2f},{tz:.2f},{step:.2f},{int(max_nodes)},{sky_h:.1f},{1 if ground_only else 0}"
+    tmp_path = NAV_REQ_TXT + ".tmp"
+    wrote = False
+    for attempt in range(5):
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_path, NAV_REQ_TXT)
+            wrote = True
+            break
+        except OSError:
+            time.sleep(0.03 * (attempt + 1))
+    if not wrote:
+        return "write_err", [], 0
+    t0 = time.time()
+    while time.time() - t0 < wait_sec:
+        if is_stop_pressed():
+            return "stopped", [], 0
+        try:
+            if os.path.exists(NAV_RES_JSON):
+                with open(NAV_RES_JSON, "r", encoding="utf-8") as f:
+                    res = json.load(f)
+                if str(res.get("reqId", "")) == req_id:
+                    pts = [tuple(p) for p in (res.get("pts") or []) if len(p) == 3]
+                    return str(res.get("status", "failed")), pts, int(res.get("nodes", 0))
+        except Exception:
+            pass
+        time.sleep(0.06)
+    return "timeout", [], 0
+
 def wrap_deg(a):
     return (a + 180.0) % 360.0 - 180.0
+
+
+class CruiseTurnGuard:
+    """Anti-orbit / anti-circling circuit breaker for 3D flight navigation (adapted from AzurAssistant)."""
+    def __init__(self, min_step_m=1.0, progress_reset_m=2.5, max_arc_deg=210.0, max_turn_deg=150.0, max_d2d_m=22.0):
+        self.min_step_m = min_step_m
+        self.progress_reset_m = progress_reset_m
+        self.max_arc_deg = max_arc_deg
+        self.max_turn_deg = max_turn_deg
+        self.max_d2d_m = max_d2d_m
+        self.reset_all()
+
+    def reset_progress(self):
+        self.arc_deg = 0.0
+        self.turn_deg = 0.0
+        self.last_heading = None
+        self.last_radial = None
+
+    def reset_all(self):
+        self.best_d2d = None
+        self.last_pos = None
+        self.reset_progress()
+
+    def update(self, px, pz, ax, az, d2d):
+        if self.best_d2d is None or d2d < self.best_d2d - self.progress_reset_m:
+            self.best_d2d = d2d
+            self.turn_deg = 0.0
+            self.arc_deg *= 0.5
+
+        if self.last_pos is None:
+            self.last_pos = (px, pz)
+            if d2d >= 0.5:
+                self.last_radial = math.degrees(math.atan2(px - ax, pz - az))
+            return None
+
+        step_x = px - self.last_pos[0]
+        step_z = pz - self.last_pos[1]
+        if math.hypot(step_x, step_z) < self.min_step_m:
+            return None
+
+        heading = math.degrees(math.atan2(step_x, step_z))
+        if self.last_heading is not None:
+            self.turn_deg += wrap_deg(heading - self.last_heading)
+        self.last_heading = heading
+
+        if d2d >= 0.5:
+            radial = math.degrees(math.atan2(px - ax, pz - az))
+            if self.last_radial is not None:
+                self.arc_deg += wrap_deg(radial - self.last_radial)
+            self.last_radial = radial
+
+        self.last_pos = (px, pz)
+        if d2d < self.max_d2d_m and (abs(self.arc_deg) >= self.max_arc_deg or abs(self.turn_deg) >= self.max_turn_deg):
+            return f"arc={self.arc_deg:+.0f}deg turn={self.turn_deg:+.0f}deg d2d={d2d:.1f}m"
+        return None
 
 
 def is_in_battle(t):
@@ -821,6 +935,73 @@ class ClosedLoopController:
         self.px_per_deg = 10.5
         self._fwd_hold_t0 = None
         self._auto_fwd_armed = False
+        self.mount_tier = "unknown"  # "true_fly" | "glider" | "ground" | "unknown"
+        self._satiety_warned = False
+
+    def _update_mount_telemetry(self, t):
+        """v1.3.0: Auto-classify 3-tier mount capability & monitor satiety."""
+        if not t:
+            return
+        if t.get("flying") and not t.get("gliding"):
+            if self.mount_tier != "true_fly":
+                self.mount_tier = "true_fly"
+                log("  [MOUNT TIER] 识别为无体力/自由飞行坐骑 (true_fly)")
+        elif t.get("gliding") and not t.get("flying"):
+            if self.mount_tier == "unknown":
+                self.mount_tier = "glider"
+                log("  [MOUNT TIER] 识别为滑翔坐骑 (glider) -> 高差爬升自动回落贴地导航")
+        sat = (t.get("mount") or {}).get("satiety", -1)
+        if isinstance(sat, (int, float)) and 0 <= sat < 10.0:
+            if not self._satiety_warned:
+                self._satiety_warned = True
+                log(f"  [MOUNT] 警告：当前坐骑饱腹度过低 ({sat:.1f}%)，移速将衰减且无法冲刺，建议补充成品料理")
+        elif isinstance(sat, (int, float)) and sat >= 20.0:
+            self._satiety_warned = False
+
+    def _plan_cave_exit_v130(self, world_id, start_xyz, max_nodes=1100):
+        """v1.3.0 Dual-engine cave exit: offline multi-layer NavMesh first, Lua raycast A* fallback."""
+        nm = _get_navmesh()
+        if nm is not None:
+            wps, tag = nm.plan_cave_exit(world_id, start_xyz)
+            if wps:
+                return "ok", wps, 0, tag
+        st_ex, pts_ex, n_ex = request_nav_path(
+            "sky",
+            (start_xyz[0], start_xyz[1] + 1.5, start_xyz[2]),
+            step=3.5, max_nodes=max_nodes, sky_h=55.0, ground_only=False, wait_sec=2.4,
+        )
+        if st_ex == "ok" and len(pts_ex) >= 2:
+            return "ok", pts_ex[1:], n_ex, "lua_sky"
+        return st_ex, [], n_ex, "lua_sky"
+
+    def _plan_cave_entry_v130(self, world_id, goal_xyz, max_nodes=1200):
+        """
+        v1.3.0 Triple-engine cave entry:
+          1) Offline multi-layer NavMesh / verified tunnel corridor (<15ms)
+          2) Lua 3D reverse find-sky A*
+          3) Lua radial open-sky pocket entrance probe (`mode="pocket"`)
+        """
+        nm = _get_navmesh()
+        if nm is not None:
+            wps, tag = nm.plan_cave_entry(world_id, goal_xyz)
+            if wps and len(wps) >= 2:
+                return "ok", wps, 0, tag
+        gx, gy, gz = goal_xyz
+        st_en, pts_en, n_en = request_nav_path(
+            "sky",
+            (gx, gy + 1.5, gz),
+            step=3.5, max_nodes=max_nodes, sky_h=55.0, ground_only=False, wait_sec=2.6,
+        )
+        if st_en == "ok" and len(pts_en) >= 2:
+            return "ok", list(reversed(pts_en)), n_en, "lua_sky"
+        st_pk, pts_pk, n_pk = request_nav_path(
+            "pocket",
+            (gx, gy + 1.5, gz),
+            step=3.5, max_nodes=120, sky_h=55.0, ground_only=False, wait_sec=1.5,
+        )
+        if st_pk == "ok" and len(pts_pk) >= 2:
+            return "ok", list(reversed(pts_pk)), n_pk, "lua_pocket"
+        return st_en, [], n_en, "failed"
 
     def cancel_auto_forward(self):
         """Cancel Azur Promilia mount auto-forward (triggered when W is held >= 2s) by tapping S briefly."""
@@ -1409,7 +1590,7 @@ class ClosedLoopController:
                         mounted_ok = True
                         break
                 if mounted_ok:
-                    time.sleep(0.25)  # wait past brief (0,0,0) mount-swap frame
+                    time.sleep(0.45)  # wait past mount-summon animation & brief (0,0,0) frame
                     break
         t = read_telem()
         if t and t.get("rays", {}).get("DN", 35.0) <= 3.0:
@@ -1450,14 +1631,14 @@ class ClosedLoopController:
             move_mouse_rel(step_px, 0)
             time.sleep(0.03)
 
-    def stuck_escape(self, rays, attempt):
+    def stuck_escape(self, rays, attempt, above_roof_trap=False):
         self.release_all()
         t_cur = read_telem()
         if t_cur and not t_cur.get("mounted"):
             log("  [STUCK ESCAPE] Dismounted -> retrying T to remount")
             tap_key("mount", 0.08)
             time.sleep(0.4)
-        elif t_cur and t_cur.get("mounted") and attempt >= 2 and rays["DN"] <= 3.5 and rays["UP"] >= 14.0:
+        elif (not above_roof_trap) and t_cur and t_cur.get("mounted") and attempt >= 2 and rays["DN"] <= 3.5 and rays["UP"] >= 14.0:
             log(f"  [STUCK ESCAPE #{attempt}] Grounded mount soft-lock -> dismount & remount")
             tap_key("mount", 0.10)
             time.sleep(1.7)
@@ -1468,7 +1649,9 @@ class ClosedLoopController:
         under_roof = (rays["UP"] <= 14.0)
         pocket_blocked = (rays["F"] <= 7.0 and rays["FL"] <= 7.0 and rays["FR"] <= 7.0)
         vert_key = None
-        if under_roof and rays["DN"] >= 7.0:
+        if above_roof_trap:
+            vert_key = "ascend" if rays["UP"] >= 14.0 else None
+        elif under_roof and rays["DN"] >= 7.0:
             vert_key = "descend"
         elif not under_roof and rays["UP"] >= 35.0 and not pocket_blocked:
             vert_key = "ascend"
@@ -1476,10 +1659,10 @@ class ClosedLoopController:
             vert_key = "descend"
 
         turn_dir = 1.0 if rays["FR"] > rays["FL"] else (-1.0 if rays["FL"] > rays["FR"] else (1.0 if attempt % 2 == 0 else -1.0))
-        turn_deg = turn_dir * (115.0 if (under_roof or pocket_blocked) else 65.0)
-        back_s = 1.35 if (under_roof or pocket_blocked) else 0.9
-        fwd_s = 1.5 if (under_roof or pocket_blocked) else 0.85
-        log(f"  [STUCK ESCAPE #{attempt}] S({back_s:.1f}s) + {vert_key or 'flat'} + turn({turn_deg:+.0f} deg) + W({fwd_s:.1f}s) | rays={rays}")
+        turn_deg = turn_dir * (125.0 if (above_roof_trap or under_roof or pocket_blocked) else 65.0)
+        back_s = 1.45 if (above_roof_trap or under_roof or pocket_blocked) else 0.9
+        fwd_s = 1.8 if above_roof_trap else (1.5 if (under_roof or pocket_blocked) else 0.85)
+        log(f"  [STUCK ESCAPE #{attempt}] S({back_s:.1f}s) + {vert_key or 'flat'} + turn({turn_deg:+.0f} deg) + W({fwd_s:.1f}s) | roofTrap={above_roof_trap} rays={rays}")
 
         self.hold("back", True)
         if vert_key: self.hold(vert_key, True)
@@ -1497,21 +1680,53 @@ class ClosedLoopController:
             if is_stop_pressed(): self.release_all(); return
             time.sleep(0.05)
         self.release_all()
+        return {"turn_dir": turn_dir, "under_roof": under_roof, "pocket_blocked": pocket_blocked}
 
     def walk_to(self, label, goal_xyz, timeout_sec=40.0):
-        """Ground walking + jump/raycast obstacle-avoidance navigation for no-mount maps (e.g. 夏露露村)."""
+        """Ground walking + Lua 3D ground A* waypoints + jump/raycast obstacle avoidance (e.g. 夏露露村)."""
         gx, gy, gz = goal_xyz
         t_start = time.time()
         last_prog_t = t_start
         t_init = read_telem()
         if not t_init:
             return {"ok": False, "reason": "no_telemetry"}
+        # Pre-warm offline NavMesh BEFORE holding any movement key to avoid ~1s sync stall mid-walk
+        nm_pre = _get_navmesh()
+        if nm_pre is not None:
+            nm_pre.get_mesh(t_init.get("worldId"))
         last_prog_pos = (t_init["x"], t_init["y"], t_init["z"])
         start_d3 = math.dist(last_prog_pos, goal_xyz)
         min_d3 = start_d3
         dodges, escapes = 0, 0
         last_jump_t = 0.0
+        waypoints = []
+        nav_queried = False
         log(f"  [WALK] Ground-only zone (canMount=False) -> walking to {label} (d3={start_d3:.1f}m)")
+        def _query_walk_nav(px0, py0, pz0):
+            # When target is significantly higher (e.g. 2nd floor / balcony), search IN REVERSE
+            # from the tiny upper floor down the stairs to the player, then reverse waypoints!
+            rev = (gy - py0) >= 2.2
+            s_xyz = (gx, gy + 1.1, gz) if rev else (px0, py0 + 1.1, pz0)
+            t_xyz = (px0, py0 + 1.1, pz0) if rev else (gx, gy + 1.1, gz)
+            st0, pts0, nodes0 = request_nav_path(
+                "point", s_xyz, t_xyz,
+                step=1.6, max_nodes=2800, ground_only=True, wait_sec=5.5,
+            )
+            if st0 == "ok" and len(pts0) >= 2:
+                if rev:
+                    pts0 = list(reversed(pts0))
+                return st0, pts0[1:], nodes0, rev
+            return st0, [], nodes0, rev
+
+        if start_d3 >= 10.0 and (abs(gy - t_init["y"]) >= 2.2 or not t_init.get("losClear", False)):
+            nav_queried = True
+            st, wps, nodes, is_rev = _query_walk_nav(t_init["x"], t_init["y"], t_init["z"])
+            if st == "ok" and wps:
+                waypoints = wps
+                tag = "反向(高处→玩家)" if is_rev else "正向"
+                log(f"  [WALK NAV] 3D贴地A*{tag}寻路成功 ({nodes} nodes -> {len(waypoints)} 拐点)")
+            else:
+                log(f"  [WALK NAV] 3D贴地A*未命中 (rev={is_rev}, status={st}, nodes={nodes})，回退直走避障")
         try:
             while time.time() - t_start < timeout_sec:
                 if is_stop_pressed():
@@ -1521,40 +1736,72 @@ class ClosedLoopController:
                     time.sleep(0.05)
                     continue
                 px, py, pz = t["x"], t["y"], t["z"]
-                dx, dy, dz = gx - px, gy - py, gz - pz
-                d2d = math.hypot(dx, dz)
-                d3 = math.sqrt(dx*dx + dy*dy + dz*dz)
-                if d3 < min_d3:
-                    min_d3 = d3
-                if d3 <= 4.2 or (d2d <= 2.8 and abs(dy) <= 3.0):
+                dx_g, dy_g, dz_g = gx - px, gy - py, gz - pz
+                d2d_g = math.hypot(dx_g, dz_g)
+                d3_g = math.sqrt(dx_g*dx_g + dy_g*dy_g + dz_g*dz_g)
+                if d3_g < min_d3:
+                    min_d3 = d3_g
+                if d3_g <= 4.2 or (d2d_g <= 2.8 and abs(dy_g) <= 3.0):
                     self.release_all()
                     return {
                         "ok": True, "label": label,
-                        "start_d3": round(start_d3, 1), "end_d3": round(d3, 1),
+                        "start_d3": round(start_d3, 1), "end_d3": round(d3_g, 1),
                         "elapsed": round(time.time() - t_start, 2),
                         "dodges": dodges, "roof_holds": 0, "escapes": escapes,
                         "end_pos": [round(px, 2), round(py, 2), round(pz, 2)],
                     }
-                rays = t.get("rays", {"F": 35.0, "FL": 35.0, "FR": 35.0, "UP": 35.0, "DN": 3.0})
-                bias = 0.0
-                if rays["F"] <= 7.0:
-                    bias = 55.0 if rays["FR"] >= rays["FL"] else -55.0
-                    dodges += 1
-                elif rays["FL"] <= 3.5 and rays["FR"] > 7.0:
-                    bias = 30.0
-                    dodges += 1
-                elif rays["FR"] <= 3.5 and rays["FL"] > 7.0:
-                    bias = -30.0
-                    dodges += 1
 
+                # Advance waypoint queue if active
+                while len(waypoints) > 1:
+                    wx, wy, wz = waypoints[0]
+                    if math.hypot(wx - px, wz - pz) <= 1.85 and abs(wy - (py + 1.1)) <= 2.2:
+                        waypoints.pop(0)
+                    else:
+                        break
+                ax, ay, az = waypoints[0] if waypoints else (gx, gy, gz)
+                dx, dy, dz = ax - px, ay - py, az - pz
+
+                rays = t.get("rays", {"F": 35.0, "FL": 35.0, "FR": 35.0, "UP": 35.0, "DN": 3.0, "FDN": 3.0})
                 desired = math.degrees(math.atan2(dx, dz))
+                bias = 0.0
+                # v1.3.0: Bridge / cliff drop protection along ACTUAL facing yaw (matches FDN ray)
+                cliff_ahead = False
+                if (not waypoints) and d3_g > 6.0:
+                    fdn = rays.get("FDN", 3.0)
+                    if fdn >= 7.0 and rays.get("DN", 3.0) <= 3.5:
+                        cliff_ahead = True
+                    else:
+                        nm = _get_navmesh()
+                        if nm is not None:
+                            safe_m = nm.floor_ahead(t.get("worldId"), (px, pz), t["yaw"], metres=4.5, height=py)
+                            if safe_m is not None and safe_m < 1.8:
+                                cliff_ahead = True
+                if cliff_ahead:
+                    bias = 70.0 if rays["FR"] >= rays["FL"] else -70.0
+                    dodges += 1
+                elif waypoints:
+                    # Following floor-snapped A* stairs/corridor: only dodge very close obstacles so we don't steer off stairs
+                    if rays["F"] <= 3.2 and math.hypot(dx, dz) > 2.2:
+                        bias = 35.0 if rays["FR"] >= rays["FL"] else -35.0
+                        dodges += 1
+                else:
+                    if rays["F"] <= 7.0:
+                        bias = 55.0 if rays["FR"] >= rays["FL"] else -55.0
+                        dodges += 1
+                    elif rays["FL"] <= 3.5 and rays["FR"] > 7.0:
+                        bias = 30.0
+                        dodges += 1
+                    elif rays["FR"] <= 3.5 and rays["FL"] > 7.0:
+                        bias = -30.0
+                        dodges += 1
+
                 err = wrap_deg(desired + bias - t["yaw"])
                 if abs(err) > 3.5:
                     move_mouse_rel(max(-60.0, min(60.0, err * self.px_per_deg * 0.55)), 0)
-                self.hold("forward", abs(err) < 60.0)
+                self.hold("forward", (not cliff_ahead) and abs(err) < 60.0)
 
                 now = time.time()
-                if (dy > 0.6 or rays["F"] <= 7.0) and (now - last_jump_t >= 1.1):
+                if (not waypoints) and (dy > 0.6 or rays["F"] <= 7.0) and (now - last_jump_t >= 1.1):
                     tap_key("ascend", 0.09)  # Space to jump over curbs/stairs/fences
                     last_jump_t = now
 
@@ -1562,6 +1809,18 @@ class ClosedLoopController:
                     moved = math.dist((px, py, pz), last_prog_pos)
                     if moved < 1.2:
                         escapes += 1
+                        if escapes in (2, 4):
+                            nav_queried = True
+                            self.release_all()
+                            st, wps, nodes, is_rev = _query_walk_nav(px, py, pz)
+                            if st == "ok" and wps:
+                                waypoints = wps
+                                log(f"  [WALK NAV] 卡死重规划成功 (rev={is_rev}, {nodes} nodes -> {len(waypoints)} 拐点)")
+                                t_a = read_telem()
+                                if t_a:
+                                    last_prog_pos = (t_a["x"], t_a["y"], t_a["z"])
+                                last_prog_t = time.time()
+                                continue
                         turn_dir = 1.0 if rays["FR"] >= rays["FL"] else -1.0
                         log(f"  [WALK STUCK #{escapes}] back + turn({turn_dir*85:+.0f}) + jump | rays={rays}")
                         self.release_all()
@@ -1585,7 +1844,7 @@ class ClosedLoopController:
         t_pre = read_telem()
         ground_only = bool(t_pre and (t_pre.get("worldId") in (200,)))
         if ground_only:
-            return self.walk_to(label, goal_xyz, timeout_sec=max(timeout_sec, 45.0))
+            return self.walk_to(label, goal_xyz, timeout_sec=max(timeout_sec, 75.0))
 
         self.ensure_flying()
         t_after_m = read_telem()
@@ -1600,12 +1859,22 @@ class ClosedLoopController:
             log(f"  [MOUNT] 无法召唤坐骑 (worldId={t_after_m.get('worldId')}) -> 自动切换步行模式")
             return self.walk_to(label, goal_xyz, timeout_sec=max(timeout_sec, 45.0))
 
+        self._update_mount_telemetry(t_after_m)
+        if self.mount_tier == "glider" and t_after_m and (gy - t_after_m["y"]) > 12.0:
+            log(f"  [MOUNT TIER] 滑翔坐骑面对高差爬升 (dy={gy - t_after_m['y']:+.1f}m) -> 切换贴地导航")
+            return self.walk_to(label, goal_xyz, timeout_sec=max(timeout_sec, 60.0))
+
         t_start = time.time()
         last_prog_t = t_start
         last_log_t = 0.0
         t_init = read_telem()
         if not t_init:
             return {"ok": False, "reason": "no_telemetry"}
+        # Pre-warm offline NavMesh before entering flight loop so cave planning never stalls mid-air
+        nm_pre = _get_navmesh()
+        if nm_pre is not None:
+            nm_pre.get_mesh(t_init.get("worldId"))
+        last_mount_poll_t = t_start
         last_prog_pos = (t_init["x"], t_init["y"], t_init["z"])
         start_d3 = math.dist(last_prog_pos, goal_xyz)
         dodges, roof_holds, escapes = 0, 0, 0
@@ -1613,6 +1882,33 @@ class ClosedLoopController:
         boost_y = None
         grace_used = False
         cur_timeout = timeout_sec
+        turn_guard = CruiseTurnGuard()
+        side_pass_until = 0.0
+        side_pass_yaw = None
+        stuck_anchor = None          # ((px, py, pz), d3d_g) where obstacle escalation started
+        wall_streak = 0              # consecutive unconfirmed escapes against the same obstacle
+        last_active_wp = None
+
+        # Bidirectional 3D Find-Sky Waypoint Queues (v1.3.0)
+        exit_wps = []          # waypoints to fly OUT of current cave/overhang to open sky
+        entry_wps = []         # reversed waypoints to fly FROM open sky INTO target cave/roof
+        entry_queried = False
+        entry_sky_phase = False  # True while flying to entry_wps[0] (the sky anchor above cave mouth)
+
+        # Phase 0 (EXIT): If starting under a cave/roof/overhang with no direct LOS to goal, find sky first!
+        if (not t_init.get("playerSkyClear", True)) and (not t_init.get("losClear", False)) and start_d3 >= 16.0:
+            log(f"  [NAV EXIT] 当前处于洞穴/遮挡下方 (UP={t_init.get('rays',{}).get('UP',0):.0f}) -> 双引擎出洞寻路...")
+            st_ex, wps_ex, n_ex, src_ex = self._plan_cave_exit_v130(
+                t_init.get("worldId", 100),
+                (t_init["x"], t_init["y"], t_init["z"]),
+                max_nodes=1100,
+            )
+            if st_ex == "ok" and wps_ex:
+                exit_wps = wps_ex
+                cur_timeout += 14.0
+                log(f"  [NAV EXIT] 出洞路线就绪 [{src_ex}] ({n_ex} nodes -> {len(exit_wps)} 拐点): 洞口天空={exit_wps[-1]}")
+            else:
+                log(f"  [NAV EXIT] 未找到出洞路线 (src={src_ex}, status={st_ex}, nodes={n_ex})，沿常规避障飞出")
 
         try:
             while True:
@@ -1648,28 +1944,135 @@ class ClosedLoopController:
                 yaw = t["yaw"]
                 rays = t["rays"]
                 los_clear = t.get("losClear", False)
+                goal_sky_clear = t.get("goalSkyClear", True)
 
-                dx, dy, dz = gx - px, (gy + 1.5) - py, gz - pz
-                d2d = math.hypot(dx, dz)
-                d3d = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if d3d < min_d3:
-                    min_d3 = d3d
+                dx_g, dy_g, dz_g = gx - px, (gy + 1.5) - py, gz - pz
+                d2d_g = math.hypot(dx_g, dz_g)
+                d3d_g = math.sqrt(dx_g * dx_g + dy_g * dy_g + dz_g * dz_g)
+                if d3d_g < min_d3:
+                    min_d3 = d3d_g
 
-                if d3d <= CONFIG["arrive_radius_3d"] or (d2d <= CONFIG["arrive_radius_2d"] and abs(dy) <= 3.5):
+                if d3d_g <= CONFIG["arrive_radius_3d"] or (d2d_g <= CONFIG["arrive_radius_2d"] and abs(dy_g) <= 3.5):
                     return {
                         "ok": True, "label": label,
-                        "start_d3": round(start_d3, 1), "end_d3": round(d3d, 1),
+                        "start_d3": round(start_d3, 1), "end_d3": round(d3d_g, 1),
                         "elapsed": round(time.time() - t_start, 2),
                         "dodges": dodges, "roof_holds": roof_holds, "escapes": escapes,
                         "end_pos": [px, py, pz],
                     }
 
+                # Phase 1 (ENTRY): Once within collider streaming range (<=115m), if goal is under cave/roof, solve cave entry!
+                if (not exit_wps) and (not entry_queried) and (not los_clear) and (not goal_sky_clear) and d3d_g <= 115.0:
+                    entry_queried = True
+                    self.release_all()
+                    log(f"  [NAV ENTRY] 目标处于洞穴/顶盖下方 (d3={d3d_g:.1f}m) -> 三引擎洞口寻路 (NavMesh/Lua-Sky/Pocket)...")
+                    st_en, wps_en, n_en, src_en = self._plan_cave_entry_v130(
+                        t.get("worldId", 100),
+                        (gx, gy, gz),
+                        max_nodes=1200,
+                    )
+                    if st_en == "ok" and wps_en:
+                        entry_wps = wps_en
+                        entry_sky_phase = True
+                        boost_y = None
+                        cur_timeout += 18.0
+                        log(f"  [NAV ENTRY] 进洞路线就绪 [{src_en}] ({n_en} nodes -> {len(entry_wps)} 拐点): 洞口天空={entry_wps[0]}")
+                    else:
+                        log(f"  [NAV ENTRY] 未找到进洞路线 (src={src_en}, status={st_en}, nodes={n_en})，继续常规导航")
+                    last_prog_t = time.time()
+                    t_after_q = read_telem()
+                    if t_after_q:
+                        last_prog_pos = (t_after_q["x"], t_after_q["y"], t_after_q["z"])
+                    continue
+
+                # Determine active sub-target (exit_wps -> entry_wps -> final goal)
+                in_tunnel_wp = False
+                if exit_wps:
+                    if t.get("playerSkyClear", False) and rays["UP"] >= 35.0 and len(exit_wps) <= 2:
+                        log("  [NAV EXIT] 已飞出遮挡进入开阔天空，切回主航线")
+                        exit_wps.clear()
+                    else:
+                        while exit_wps and math.dist((px, py, pz), exit_wps[0]) <= 4.5:
+                            exit_wps.pop(0)
+                        if not exit_wps:
+                            log("  [NAV EXIT] 完成所有出洞拐点，切回主航线")
+                if (not exit_wps) and entry_wps:
+                    if los_clear and d3d_g <= 20.0:
+                        entry_wps.clear()
+                        entry_sky_phase = False
+                    else:
+                        arr_r = 5.5 if entry_sky_phase else 4.2
+                        while len(entry_wps) > 1 and math.dist((px, py, pz), entry_wps[0]) <= arr_r:
+                            entry_wps.pop(0)
+                            entry_sky_phase = False
+                            arr_r = 4.2
+
+                if exit_wps:
+                    ax, ay, az = exit_wps[0]
+                    in_tunnel_wp = True
+                    dx, dy, dz = ax - px, ay - py, az - pz
+                elif entry_wps:
+                    ax, ay, az = entry_wps[0]
+                    in_tunnel_wp = (not entry_sky_phase)
+                    dx, dy, dz = ax - px, ay - py, az - pz
+                else:
+                    ax, ay, az = gx, gy + 1.5, gz
+                    dx, dy, dz = dx_g, dy_g, dz_g
+
+                d2d = math.hypot(dx, dz)
+                d3d = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                if last_active_wp is None or math.dist(last_active_wp, (ax, ay, az)) > 2.0:
+                    last_active_wp = (ax, ay, az)
+                    turn_guard.reset_all()
+                    side_pass_until = 0.0
+                    side_pass_yaw = None
+
+                # Net-progress escape confirmation (FlightObstacleMemo ConfirmEscape pattern)
+                if stuck_anchor is not None:
+                    anchor_pos, anchor_d3 = stuck_anchor
+                    moved_anchor = math.dist((px, py, pz), anchor_pos)
+                    gain_d3 = anchor_d3 - d3d_g
+                    if moved_anchor >= 6.0 and gain_d3 >= 8.0:
+                        log(f"  [NAV] 确认脱困推进 (离卡点 {moved_anchor:.1f}m, 缩距 {gain_d3:.1f}m) -> 重置连续卡墙计数({wall_streak}->0)")
+                        stuck_anchor = None
+                        wall_streak = 0
+
+                # Anti-orbit circuit breaker (CruiseTurnGuard pattern)
+                if (not in_tunnel_wp) and time.time() >= side_pass_until:
+                    orbit_reason = turn_guard.update(px, pz, ax, az, d2d)
+                    if orbit_reason:
+                        log(f"  [ANTI-ORBIT] 检测到空中盘旋 ({orbit_reason}) -> 刹车悬停重新对准")
+                        self.release_all()
+                        self.cancel_auto_forward()
+                        time.sleep(0.25)
+                        t_br = read_telem()
+                        if t_br and t_br.get("mounted"):
+                            bx, bz = t_br["x"], t_br["z"]
+                            b_d2d = math.hypot(ax - bx, az - bz)
+                            if b_d2d >= 3.5:
+                                b_yaw_err = wrap_deg(math.degrees(math.atan2(ax - bx, az - bz)) - t_br["yaw"])
+                                if abs(b_yaw_err) > 5.0:
+                                    self.turn_by_deg(b_yaw_err, steps=6)
+                            last_prog_pos = (t_br["x"], t_br["y"], t_br["z"])
+                        turn_guard.reset_all()
+                        last_prog_t = time.time()
+                        continue
+
                 desired_yaw = math.degrees(math.atan2(dx, dz))
+                # Parallel-bypass heading after lateral stuck escape (FlightSidePass pattern)
+                if side_pass_yaw is not None:
+                    if time.time() >= side_pass_until or los_clear or d2d < 10.0 or rays["F"] <= 7.0 or in_tunnel_wp:
+                        side_pass_until = 0.0
+                        side_pass_yaw = None
+                    else:
+                        pull = max(-12.0, min(12.0, wrap_deg(desired_yaw - side_pass_yaw)))
+                        desired_yaw = wrap_deg(side_pass_yaw + pull)
                 yaw_bias = 0.0
                 if rays["F"] <= 7.0:
                     dodges += 1
                     yaw_bias = 55.0 if rays["FR"] >= rays["FL"] else -55.0
-                elif not los_clear and rays["F"] <= 14.0:
+                elif not los_clear and rays["F"] <= 14.0 and not in_tunnel_wp:
                     dodges += 1
                     yaw_bias = 38.0 if rays["FR"] >= rays["FL"] else -38.0
                 elif rays["FL"] <= 7.0 and rays["FR"] > rays["FL"]:
@@ -1679,20 +2082,29 @@ class ClosedLoopController:
                     dodges += 1
                     yaw_bias = -30.0
 
-                target_y = (gy + 1.5) if (los_clear or d2d < 18.0 or cruise_y is None) else cruise_y
+                if in_tunnel_wp:
+                    # Inside cave/exit tunnel: track exact 3D waypoint altitude without climbing into ceiling
+                    target_y = ay
+                elif entry_wps and entry_sky_phase:
+                    target_y = max(ay, cruise_y) if (cruise_y is not None and d2d >= 18.0) else ay
+                else:
+                    target_y = (gy + 1.5) if (los_clear or d2d < 18.0 or cruise_y is None) else cruise_y
 
-                # Persistent altitude boost after low-wall/ridge stuck escape so we fly over instead of dropping back into it
-                if boost_y is not None and d2d >= 18.0:
+                # Persistent altitude boost after low-wall/ridge stuck escape (disabled inside tunnel waypoints)
+                if (not in_tunnel_wp) and boost_y is not None and d2d >= 18.0:
                     target_y = max(target_y, boost_y)
 
                 # Adaptive ridge/cliff climb: if blocked ahead while sky above is wide open, climb over the ridge
-                if not los_clear and d2d >= 20.0 and rays["F"] <= 14.0 and rays["UP"] >= 20.0:
+                if (not in_tunnel_wp) and (not los_clear) and d2d >= 20.0 and rays["F"] <= 14.0 and rays["UP"] >= 20.0:
                     target_y = max(target_y, py + 12.0)
 
                 # Boss aggro no-fly floor: fly high over Boss arenas to avoid combat dismount
-                boss_y, climb_before_boss = boss_safe_floor(t.get("worldId", 100), px, pz, gx, gz)
-                if boss_y is not None and boss_y > target_y:
-                    target_y = boss_y
+                if not in_tunnel_wp:
+                    boss_y, climb_before_boss = boss_safe_floor(t.get("worldId", 100), px, pz, ax, az)
+                    if boss_y is not None and boss_y > target_y:
+                        target_y = boss_y
+                else:
+                    climb_before_boss = False
 
                 y_err = target_y - py
 
@@ -1703,12 +2115,12 @@ class ClosedLoopController:
                     move_mouse_rel(mdx, 0)
 
                 # Hold forward only when facing target AND not needing pure vertical climb/descent
-                need_vert_climb = (
+                need_vert_climb = (not in_tunnel_wp) and (
                     (climb_before_boss and y_err > 5.0)
                     or (y_err > 12.0 and rays["F"] <= 14.0 and rays["UP"] >= 14.0)
                     or (not los_clear and y_err > 20.0 and rays["UP"] >= 20.0)
                 )
-                need_vert_land = (d2d < 10.0 and abs(y_err) > 3.2)
+                need_vert_land = (not in_tunnel_wp) and (d2d < 10.0 and abs(y_err) > 3.2)
                 self.hold("forward", abs(yaw_err) < 55.0 and not need_vert_climb and not need_vert_land)
 
                 if rays["UP"] <= 7.0 and rays["FL"] <= 7.0 and rays["FR"] <= 7.0 and rays["DN"] >= 7.0:
@@ -1723,7 +2135,7 @@ class ClosedLoopController:
                         self.hold("ascend", True)
                         self.hold("descend", False)
                 elif y_err < -2.2:
-                    if rays["DN"] <= 3.0 and d2d < 16.0 and py > gy + 5.0:
+                    if (not in_tunnel_wp) and rays["DN"] <= 3.0 and d2d < 16.0 and py > ay + 5.0:
                         self.hold("ascend", False)
                         self.hold("descend", False)
                         move_mouse_rel(40, 0)
@@ -1735,9 +2147,13 @@ class ClosedLoopController:
                     self.hold("descend", False)
 
                 now = time.time()
+                if now - last_mount_poll_t >= 2.0:
+                    last_mount_poll_t = now
+                    self._update_mount_telemetry(t)
                 if now - last_log_t >= 0.5:
                     last_log_t = now
-                    log(f"  pos=({px:.1f},{py:.1f},{pz:.1f}) d3={d3d:.1f}m yaw={yaw:.0f} err={yaw_err:+.0f} bias={yaw_bias:+.0f} los={los_clear} fly={t.get('flying')} rays=F:{rays['F']:.0f}/FL:{rays['FL']:.0f}/FR:{rays['FR']:.0f}/UP:{rays['UP']:.0f}/DN:{rays['DN']:.0f}")
+                    wp_tag = f" wp={'EX' if exit_wps else ('EN' if entry_wps else '-')}{len(exit_wps or entry_wps)}" if (exit_wps or entry_wps) else ""
+                    log(f"  pos=({px:.1f},{py:.1f},{pz:.1f}) d3={d3d_g:.1f}m yaw={yaw:.0f} err={yaw_err:+.0f} bias={yaw_bias:+.0f} los={los_clear} sky={t.get('playerSkyClear',True)}/{goal_sky_clear}{wp_tag} rays=F:{rays['F']:.0f}/FL:{rays['FL']:.0f}/FR:{rays['FR']:.0f}/UP:{rays['UP']:.0f}/DN:{rays['DN']:.0f}")
 
                 if now - last_prog_t >= 1.5:
                     moved = math.dist((px, py, pz), last_prog_pos)
@@ -1745,9 +2161,36 @@ class ClosedLoopController:
                     roof_yoyo = (moved_2d < 1.5 and rays["UP"] <= 14.0 and y_err > 5.0)
                     if moved < 1.5 or roof_yoyo:
                         escapes += 1
-                        if d2d >= 15.0 and rays["UP"] >= 20.0:
-                            boost_y = max(boost_y or 0.0, py + 15.0)
-                        self.stuck_escape(rays, escapes)
+                        above_roof_trap = (not exit_wps) and (not entry_wps) and (d2d_g < 18.0 and py > gy + 6.0 and rays["DN"] <= 3.5 and not los_clear)
+                        # If trapped on cave/building roof and entry path hasn't been tried yet, force reverse find-sky now!
+                        if above_roof_trap and not entry_queried:
+                            entry_queried = True
+                            self.release_all()
+                            log(f"  [NAV ENTRY] 检测到洞顶死锁 (d2d={d2d_g:.1f}m, dy={py-gy:+.1f}m) -> 强制三引擎洞口寻路...")
+                            st_en, wps_en, n_en, src_en = self._plan_cave_entry_v130(
+                                t.get("worldId", 100),
+                                (gx, gy, gz),
+                                max_nodes=1400,
+                            )
+                            if st_en == "ok" and wps_en:
+                                entry_wps = wps_en
+                                entry_sky_phase = True
+                                boost_y = None
+                                cur_timeout += 18.0
+                                log(f"  [NAV ENTRY] 强制进洞路线就绪 [{src_en}] ({n_en} nodes -> {len(entry_wps)} 拐点)")
+                        else:
+                            wall_streak += 1
+                            if stuck_anchor is None:
+                                stuck_anchor = ((px, py, pz), d3d_g)
+                            orig_approach_yaw = math.degrees(math.atan2(ax - px, az - pz))
+                            if (not in_tunnel_wp) and (not above_roof_trap) and d2d >= 15.0 and rays["UP"] >= 20.0:
+                                boost_y = max(boost_y or 0.0, py + 15.0)
+                            esc_info = self.stuck_escape(rays, wall_streak, above_roof_trap=above_roof_trap) or {}
+                            if (not in_tunnel_wp) and (not above_roof_trap) and (not esc_info.get("under_roof")) and (not esc_info.get("pocket_blocked")) and d2d >= 12.0:
+                                side_pass_yaw = orig_approach_yaw
+                                side_pass_until = time.time() + 1.8
+                                log(f"  [SIDE-PASS] 脱困后保持平行绕行航向 {side_pass_yaw:+.0f}° (1.8s) 避免回撞墙面")
+                            turn_guard.reset_all()
                     t_after = read_telem()
                     if t_after:
                         last_prog_pos = (t_after["x"], t_after["y"], t_after["z"])
@@ -1843,17 +2286,18 @@ class ClosedLoopController:
                 time.sleep(0.08)
             self.release_all()
 
-            # Phase B: Safely dismount to walk closer only if near ground/ledge (DN <= 3.5 & |py - gy| <= 2.5)
+            # Phase B: Safely dismount to walk closer only if near ground/ledge (DN <= 4.0 & |py - gy| <= 3.2)
             if allow_dismount and not is_stop_pressed():
                 t = read_telem()
                 dn_now = t.get("rays", {}).get("DN", 35.0) if t else 35.0
                 dy_now = abs(t["y"] - gy) if t else 99.0
-                if t and dn_now <= 3.5 and dy_now <= 2.5:
+                if t and dn_now <= 4.0 and dy_now <= 3.2:
                     if t.get("mounted"):
                         tap_key("mount", 0.08)
                         time.sleep(0.65)
                     t_walk = time.time()
-                    while time.time() - t_walk < 3.5 and not is_stop_pressed():
+                    nudge_idx = 0
+                    while time.time() - t_walk < 4.5 and not is_stop_pressed():
                         t = read_telem()
                         if not t:
                             time.sleep(0.06)
@@ -1870,13 +2314,21 @@ class ClosedLoopController:
                             continue
                         dx, dz = gx - t["x"], gz - t["z"]
                         d2d = math.hypot(dx, dz)
-                        if d2d <= 1.2:
+                        if d2d <= 1.5:
                             self.release_all()
-                            time.sleep(0.40)
+                            time.sleep(0.28)
                             t2 = read_telem()
                             if t2 and has_chest_prompt(t2.get("interact", {})):
                                 last_inter = t2["interact"]
                                 return True
+                            # Micro-orbit nudge to bypass overlapping bush/ore interact priority (e.g. 灌木/闪锡矿)
+                            if nudge_idx < 3:
+                                nudge_key = ("left", "right", "back")[nudge_idx]
+                                nudge_dur = (0.32, 0.55, 0.28)[nudge_idx]
+                                nudge_idx += 1
+                                tap_key(nudge_key, nudge_dur)
+                                time.sleep(0.20)
+                                continue
                             break
                         desired = math.degrees(math.atan2(dx, dz))
                         err = wrap_deg(desired - t["yaw"])
@@ -2251,38 +2703,67 @@ class ClosedLoopController:
                 # First approach: align 2D directly over the egg nest before dismounting so we drop straight into the nest
                 align_over_egg_airborne(target_r=0.85, max_sec=6.5)
 
-            # Step 1: Vertical descent over nest & mandatory active dismount (mounted has NO F prompt!)
+            # Step 1: Direct T dismount over nest (skip slow Ctrl descend unless very high)
             t = read_telem()
             if t and t.get("mounted"):
                 self.cancel_auto_forward()
                 dn = t.get("rays", {}).get("DN", 35.0)
                 dy = t["y"] - gy
-                if dn > 2.8 or dy > 1.8:
-                    log(f"  [EGG] 垂直下降准备落巢下坐骑 (DN={dn:.1f}, dy={dy:+.1f})...")
+                if dy > 12.0 and dn > 10.0:
+                    log(f"  [EGG] 高度偏高先略微下降 (DN={dn:.1f}, dy={dy:+.1f})...")
                     t_desc0 = time.time()
                     self.hold("descend", True)
-                    while time.time() - t_desc0 < 4.0 and not is_stop_pressed():
+                    while time.time() - t_desc0 < 2.2 and not is_stop_pressed():
                         td = read_telem()
                         if not td or not td.get("mounted"):
                             break
-                        if td.get("rays", {}).get("DN", 35.0) <= 2.5 or (td["y"] - gy) <= 1.6:
+                        if td.get("rays", {}).get("DN", 35.0) <= 9.0 or (td["y"] - gy) <= 10.0:
                             break
                         time.sleep(0.06)
                     self.hold("descend", False)
-                    time.sleep(0.15)
+                    time.sleep(0.10)
+                    t_post = read_telem()
+                    if t_post:
+                        t = t_post
+                        dn = t.get("rays", {}).get("DN", dn)
+                        dy = t["y"] - gy
 
-                log(f"  [EGG] 第 {attempt}/{max_attempts} 次主动按 T 下坐骑...")
-                for _dm in range(2):
-                    tap_key("mount", 0.08)
-                    for _ in range(16):
-                        time.sleep(0.1)
+                if t.get("mounted"):
+                    log(f"  [EGG] 第 {attempt}/{max_attempts} 次直接按 T 下坐骑自由落巢 (DN={dn:.1f}, dy={dy:+.1f})...")
+                    for _dm in range(2):
+                        tap_key("mount", 0.08)
+                        for _ in range(16):
+                            time.sleep(0.1)
+                            td = read_telem()
+                            if td and not td.get("mounted"):
+                                break
                         td = read_telem()
                         if td and not td.get("mounted"):
                             break
+
+                # Wait for free-fall touchdown so ground micro-approach doesn't start mid-air
+                t_land0 = time.time()
+                prev_ly = None
+                still_ticks = 0
+                while time.time() - t_land0 < 2.0 and not is_stop_pressed():
                     td = read_telem()
-                    if td and not td.get("mounted"):
+                    if not td:
+                        time.sleep(0.06)
+                        continue
+                    if has_egg_prompt(td.get("interact", {})):
                         break
-                time.sleep(0.25)
+                    ly = td["y"]
+                    l_dn = td.get("rays", {}).get("DN", 35.0)
+                    if abs(ly - gy) <= 2.2 and l_dn <= 2.2:
+                        break
+                    if prev_ly is not None and abs(ly - prev_ly) < 0.08:
+                        still_ticks += 1
+                    else:
+                        still_ticks = 0
+                    prev_ly = ly
+                    if still_ticks >= 2 and (time.time() - t_land0) >= 0.25:
+                        break
+                    time.sleep(0.06)
 
             # Step 2: Ground micro-approach until egg prompt appears
             # Note: moving camera alone doesn't rotate the character body; tapping W toward the egg turns the body & triggers the F prompt!
@@ -2430,10 +2911,10 @@ if __name__ == "__main__":
             params = "" if IS_FROZEN else f'"{os.path.abspath(__file__)}"'
             ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, EXE_DIR, 1)
             sys.exit(0)
-        os.system("title ChestRunner v1.2.1")
+        os.system("title ChestRunner v1.3.0")
         print("========================================================")
-        print("  蓝色星原：旅谣 自动日常宝箱工具 v1.2.1")
-        print("  零写内存｜配合 world.radar.beta v1.2.0+")
+        print("  蓝色星原：旅谣 自动日常宝箱工具 v1.3.0")
+        print("  零写内存｜配合 world.radar.beta v1.3.0+")
         print("  推荐 1 号位放置飞行坐骑：森彩灵蝶 / 怯影之翼")
         print("========================================================")
         print()
@@ -2565,7 +3046,7 @@ if __name__ == "__main__":
         "stopped_by_hotkey": False,
     }
     hud = None
-    log(f"=== ChestRunner v1.2.1 Start (Admin={is_admin}, region={reg_str}, mode={mode_str}, radar_only={args.radar_only}, mount_slot={args.mount_slot}, stop_key={stop_key_name}, log_retain_days={args.log_retain_days}, pruned={pruned_cnt}) ===")
+    log(f"=== ChestRunner v1.3.0 Start (Admin={is_admin}, region={reg_str}, mode={mode_str}, radar_only={args.radar_only}, mount_slot={args.mount_slot}, stop_key={stop_key_name}, log_retain_days={args.log_retain_days}, pruned={pruned_cnt}) ===")
     log(f"[LOGS] text={run_log} | jsonl={out_jsonl}")
     try:
         t_flag_ts = time.time()
@@ -2909,7 +3390,7 @@ if __name__ == "__main__":
         total_sec = round(time.time() - run_t0, 1)
         log(f"=== RUN SUMMARY | 区域={stats['region']} | 模式={stats['mode']} | 耗时={total_sec}s ({total_sec/60:.1f}m) | 传送={stats['tp_ok']}/{stats['tp_ok']+stats['tp_fail']} | 抵达={stats['fly_ok']}/{stats['fly_ok']+stats['fly_fail']} | 已开真宝箱={stats['opened_real']} | 开箱失败={stats['open_fail']} | 已捡蛋={stats['eggs_picked']} | 跳过蛋={stats['eggs_skipped']} | 跳过宝箱怪={stats['skipped_mimic']} | 无箱点位={stats['unspawned']} | 急停({stop_key_name})={stats['stopped_by_hotkey']} ===")
         log(f"=== 日志已保存: {run_log} ===")
-        log("=== ChestRunner v1.2.1 Exit ===")
+        log("=== ChestRunner v1.3.0 Exit ===")
         if interactive_mode:
             minimize_own_console(restore=True)
             try:
