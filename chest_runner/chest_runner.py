@@ -49,9 +49,82 @@ TARGET_TXT = os.path.join(STATE_DIR, "target.txt")
 NAV_REQ_TXT = os.path.join(STATE_DIR, "nav_req.txt")
 NAV_RES_JSON = os.path.join(STATE_DIR, "nav_res.json")
 ACTIVE_FLAG = os.path.join(STATE_DIR, "active.flag")
+CUSTOM_WAYPOINTS_PATH = os.path.join(EXE_DIR, "custom_waypoints.json")
 LOG_DIR = os.path.join(EXE_DIR, "logs")
 LOG_PATH = os.path.join(STATE_DIR, "runner.log")
 RUN_LOG_PATH = None
+
+_CUSTOM_WP_CACHE = {"mtime": -1.0, "entries": []}
+
+
+def _load_custom_waypoints():
+    """Hot-reload custom_waypoints.json next to ChestRunner.exe (no rebuild needed)."""
+    path = CUSTOM_WAYPOINTS_PATH
+    try:
+        if not os.path.isfile(path):
+            _CUSTOM_WP_CACHE["mtime"] = -1.0
+            _CUSTOM_WP_CACHE["entries"] = []
+            return []
+        mt = os.path.getmtime(path)
+        if mt == _CUSTOM_WP_CACHE["mtime"]:
+            return _CUSTOM_WP_CACHE["entries"]
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+        entries = raw.get("routes", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        _CUSTOM_WP_CACHE["mtime"] = mt
+        _CUSTOM_WP_CACHE["entries"] = entries
+        return entries
+    except Exception:
+        return _CUSTOM_WP_CACHE["entries"]
+
+
+def match_custom_waypoints(world_id, label, goal_xyz):
+    """
+    Match user-defined must-pass intermediate waypoints for tricky chests/locations.
+    Returns (waypoints_list_of_xyz, arrive_r_or_None, note_str) or (None, None, "").
+    """
+    entries = _load_custom_waypoints()
+    if not entries:
+        return None, None, ""
+    gx, gy, gz = float(goal_xyz[0]), float(goal_xyz[1]), float(goal_xyz[2])
+    lbl = str(label or "")
+    for item in entries:
+        if not isinstance(item, dict) or not item.get("enabled", True):
+            continue
+        try:
+            if item.get("world_id") is not None and world_id is not None:
+                if int(item["world_id"]) != int(world_id):
+                    continue
+            matched = False
+            has_selector = False
+            if item.get("id") is not None:
+                has_selector = True
+                id_tok = str(item["id"]).strip()
+                if not id_tok.startswith("#"):
+                    id_tok = "#" + id_tok
+                if id_tok in lbl:
+                    matched = True
+            if (not matched) and item.get("label_contains"):
+                has_selector = True
+                if str(item["label_contains"]) in lbl:
+                    matched = True
+            if (not matched) and item.get("target"):
+                has_selector = True
+                tx, ty, tz = [float(v) for v in item["target"][:3]]
+                tol = float(item.get("tol", 6.0))
+                if math.hypot(gx - tx, gz - tz) <= tol and abs(gy - ty) <= 5.0:
+                    matched = True
+            if not has_selector or not matched:
+                continue
+            raw_wps = item.get("waypoints") or []
+            wps = [(float(p[0]), float(p[1]), float(p[2])) for p in raw_wps if isinstance(p, (list, tuple)) and len(p) >= 3]
+            if wps:
+                arr_r = float(item["arrive_r"]) if item.get("arrive_r") is not None else None
+                note = str(item.get("note") or "")
+                return wps, arr_r, note
+        except Exception:
+            continue
+    return None, None, ""
 
 def _resolve_plan_file(filename):
     for p in (
@@ -1335,13 +1408,44 @@ class ClosedLoopController:
         log(f"[MAP SWITCH] ERR: 等待跨图加载超时 ({timeout_sec:.0f}s)")
         return False
 
+    def ensure_gameplay_ui_clear(self, reason="", max_esc=4):
+        """Ensure BigMap / overlap popup / stray cursor UI is fully closed before movement."""
+        t = read_telem()
+        if not t or not t.get("hasHero"):
+            return True
+        def _is_ui_blocking(tobj):
+            bm = tobj.get("bigmap") or {}
+            return bool(bm.get("open") or tobj.get("cursorVis") or (tobj.get("inGameplay") is False))
+        if not _is_ui_blocking(t):
+            return True
+        tag = f" ({reason})" if reason else ""
+        focus_game_window()
+        for i in range(1, max_esc + 1):
+            if is_stop_pressed():
+                return False
+            bm = t.get("bigmap") or {}
+            if bm.get("open"):
+                key_to_use = "map" if (i % 2 == 1) else "esc"
+            else:
+                key_to_use = "esc"
+            log(f"  [UI CLEAR]{tag} 检测到残留界面 (map={bm.get('open')}, cursor={t.get('cursorVis')}, inGame={t.get('inGameplay')}) -> {key_to_use.upper()} #{i}")
+            tap_key(key_to_use, 0.12)
+            time.sleep(0.45)
+            t = read_telem()
+            if (not t) or (not t.get("hasHero")) or (not _is_ui_blocking(t)):
+                return True
+        return False
+
     def teleport_to(self, tp_name, tp_xyz, timeout_sec=20.0, icon_xyz=None):
         """Zero-vision BigMap auto-teleport via read-only screen projection + mouse click."""
         tx, ty, tz = tp_xyz
         ix, iy, iz = icon_xyz if icon_xyz is not None else tp_xyz
         t_now = read_telem()
         start_pos = (t_now["x"], t_now["y"], t_now["z"]) if t_now else (0.0, 0.0, 0.0)
-        if t_now and math.dist(start_pos, tp_xyz) <= 80.0 and not t_now.get("bigmap", {}).get("open"):
+        is_village = bool(t_now and t_now.get("worldId") == 200)
+        skip_tp_r = 12.0 if is_village else 80.0
+        skip_tp_dy_ok = (abs(start_pos[1] - tp_xyz[1]) <= 3.0) if is_village else True
+        if t_now and math.dist(start_pos, tp_xyz) <= skip_tp_r and skip_tp_dy_ok and not t_now.get("bigmap", {}).get("open"):
             log(f"[TP] Already in {tp_name} spawn zone ({math.dist(start_pos, tp_xyz):.1f}m), skipping TP")
             return True
 
@@ -1428,21 +1532,23 @@ class ClosedLoopController:
             drag_unity(self.hwnd, x1, y1, x2, y2, sw, sh)
             time.sleep(0.18)
 
-        # 3. Click teleporter icon (with small offset retries + multi-icon overlap popup handling) & wait for "传送" button
+        # 3. Click teleporter icon (with patient UI settle waits + multi-icon overlap popup handling) & wait for "传送" button
+        time.sleep(0.35)  # let map inertia & icon positions fully settle before clicking
         btn_found = False
         for ox, oy in ((0, 0), (0, -8), (8, 0), (-8, 0), (0, 8)):
             if is_stop_pressed(): return False
             t = read_telem()
             bm = t["bigmap"]
             click_unity_pt(self.hwnd, bm["tp_x"] + ox, bm["tp_y"] + oy, bm["sw"], bm["sh"])
+            time.sleep(0.32)  # wait for click response / panel slide-in before polling
             pop_clicked = False
-            for _ in range(10):
+            for _ in range(12):
                 if is_stop_pressed(): return False
-                time.sleep(0.11)
+                time.sleep(0.14)
                 t = read_telem()
                 bm = t.get("bigmap", {})
                 if bm.get("btn_x", -1) > 0:
-                    time.sleep(0.28)  # let right-side detail panel slide-in animation settle
+                    time.sleep(0.45)  # let right-side detail panel slide-in animation finish completely
                     t_btn = read_telem()
                     bm_btn = t_btn.get("bigmap", {}) if t_btn else bm
                     bx = bm_btn["btn_x"] if bm_btn.get("btn_x", -1) > 0 else bm["btn_x"]
@@ -1452,7 +1558,7 @@ class ClosedLoopController:
                     btn_found = True
                     break
                 if (not pop_clicked) and bm.get("pop_x", -1) > 0:
-                    time.sleep(0.18)  # let overlap popup list finish laying out
+                    time.sleep(0.45)  # let overlap popup list finish laying out & animating
                     t_pop = read_telem()
                     bm_pop = t_pop.get("bigmap", {}) if t_pop else bm
                     px_pop = bm_pop["pop_x"] if bm_pop.get("pop_x", -1) > 0 else bm["pop_x"]
@@ -1460,19 +1566,37 @@ class ClosedLoopController:
                     log(f"[TP] Overlap popup detected -> selecting TP row at ({px_pop:.0f}, {py_pop:.0f})")
                     click_unity_pt(self.hwnd, px_pop, py_pop, bm["sw"], bm["sh"])
                     pop_clicked = True
-                    time.sleep(0.30)
+                    # Give the detail panel up to 1.5s to slide in after selecting the overlap row
+                    for _pw in range(10):
+                        if is_stop_pressed(): return False
+                        time.sleep(0.15)
+                        t_pw = read_telem()
+                        bm_pw = t_pw.get("bigmap", {}) if t_pw else {}
+                        if bm_pw.get("btn_x", -1) > 0:
+                            time.sleep(0.45)  # let '传送' button settle before clicking
+                            t_btn = read_telem()
+                            bm_btn = t_btn.get("bigmap", {}) if t_btn else bm_pw
+                            bx = bm_btn["btn_x"] if bm_btn.get("btn_x", -1) > 0 else bm_pw["btn_x"]
+                            by = bm_btn["btn_y"] if bm_btn.get("btn_y", -1) > 0 else bm_pw["btn_y"]
+                            log(f"[TP] Clicking '传送' button at ({bx:.0f}, {by:.0f})")
+                            click_unity_pt(self.hwnd, bx, by, bm_pw["sw"], bm_pw["sh"])
+                            btn_found = True
+                            break
+                    if btn_found:
+                        break
             if btn_found:
                 break
 
         if not btn_found:
             log("[TP] ERR: '传送' button not found after clicking icon! Closing map.")
-            tap_key("esc")
+            self.ensure_gameplay_ui_clear("TP_NO_BTN")
             return False
 
         # 4. Wait for loading & player position jump near tp_xyz
         # Note: Boss teleporters (e.g. 森彩灵蝶, 角斗蜥) spawn player ~50-95m outside boss arena!
         t_wait = time.time()
-        reclicked = False
+        reclicks = 0
+        last_reclick_t = t_wait
         while time.time() - t_wait < timeout_sec:
             if is_stop_pressed(): return False
             time.sleep(0.25)
@@ -1480,23 +1604,22 @@ class ClosedLoopController:
             if not t:
                 continue
             bm_w = t.get("bigmap", {})
-            if (not reclicked) and (time.time() - t_wait >= 2.2) and bm_w.get("open") and bm_w.get("btn_x", -1) > 0:
-                log(f"[TP] BigMap still open after 2.2s -> re-clicking '传送' at ({bm_w['btn_x']:.0f}, {bm_w['btn_y']:.0f})")
+            if reclicks < 2 and (time.time() - last_reclick_t >= 1.8) and bm_w.get("open") and bm_w.get("btn_x", -1) > 0:
+                reclicks += 1
+                last_reclick_t = time.time()
+                log(f"[TP] BigMap still open -> re-clicking '传送' #{reclicks} at ({bm_w['btn_x']:.0f}, {bm_w['btn_y']:.0f})")
                 click_unity_pt(self.hwnd, bm_w["btn_x"], bm_w["btn_y"], bm_w["sw"], bm_w["sh"])
-                reclicked = True
             if not bm_w.get("open") and t.get("hasHero"):
                 cur_pos = (t["x"], t["y"], t["z"])
                 d_tp = math.dist(cur_pos, tp_xyz)
                 d_moved = math.dist(cur_pos, start_pos)
-                if (d_tp <= 120.0 and d_moved >= 12.0) or d_tp <= 25.0:
+                arrived = ((d_tp <= 15.0 and d_moved >= 5.0) or d_tp <= 8.0) if (t.get("worldId") == 200) else ((d_tp <= 120.0 and d_moved >= 12.0) or d_tp <= 25.0)
+                if arrived:
                     time.sleep(2.2)  # let loading fade-in & input lock clear completely
                     log(f"[TP] Arrived at {tp_name}! pos=({t['x']:.1f},{t['y']:.1f},{t['z']:.1f}) d_tp={d_tp:.1f}m moved={d_moved:.1f}m")
                     return True
         log(f"[TP] TIMEOUT waiting for arrival at {tp_name}")
-        t_end = read_telem()
-        if t_end and t_end.get("bigmap", {}).get("open"):
-            tap_key("esc", 0.10)
-            time.sleep(0.3)
+        self.ensure_gameplay_ui_clear("TP_TIMEOUT")
         return False
 
     def select_mount_slot(self, target_slot=None):
@@ -1590,7 +1713,7 @@ class ClosedLoopController:
                         mounted_ok = True
                         break
                 if mounted_ok:
-                    time.sleep(0.45)  # wait past mount-summon animation & brief (0,0,0) frame
+                    time.sleep(0.60)  # wait past mount-summon animation & brief (0,0,0) frame
                     break
         t = read_telem()
         if t and t.get("rays", {}).get("DN", 35.0) <= 3.0:
@@ -1684,6 +1807,7 @@ class ClosedLoopController:
 
     def walk_to(self, label, goal_xyz, timeout_sec=40.0):
         """Ground walking + Lua 3D ground A* waypoints + jump/raycast obstacle avoidance (e.g. 夏露露村)."""
+        self.ensure_gameplay_ui_clear("PRE_WALK")
         gx, gy, gz = goal_xyz
         t_start = time.time()
         last_prog_t = t_start
@@ -1701,7 +1825,24 @@ class ClosedLoopController:
         last_jump_t = 0.0
         waypoints = []
         nav_queried = False
+        custom_wp_active = False
+        custom_wp_arrive_r = 2.5
         log(f"  [WALK] Ground-only zone (canMount=False) -> walking to {label} (d3={start_d3:.1f}m)")
+        c_wps, c_arr_r, c_note = match_custom_waypoints(t_init.get("worldId"), label, goal_xyz)
+        if c_wps:
+            # Smart entry-point trim: if player is already close to an intermediate node, join from there
+            p0 = (t_init["x"], t_init["y"], t_init["z"])
+            best_i = min(range(len(c_wps)), key=lambda i: math.dist(p0, c_wps[i]))
+            if best_i > 0 and math.dist(p0, c_wps[best_i]) <= 22.0 and math.dist(p0, c_wps[best_i]) + 6.0 < math.dist(p0, c_wps[0]):
+                c_wps = c_wps[best_i:]
+                log(f"  [CUSTOM WP] 就近切入第 {best_i+1} 个步行节点 (跳过前面 {best_i} 个)")
+            waypoints = list(c_wps) + [(gx, gy, gz)]
+            custom_wp_active = True
+            custom_wp_arrive_r = float(c_arr_r) if c_arr_r else 2.5
+            nav_queried = True
+            timeout_sec += max(25.0, 6.0 * len(c_wps))
+            note_s = f" | {c_note}" if c_note else ""
+            log(f"  [CUSTOM WP] 命中步行手工必经节点 ({len(c_wps)} 个{note_s}): start={c_wps[0]} -> end={c_wps[-1]}")
         def _query_walk_nav(px0, py0, pz0):
             # When target is significantly higher (e.g. 2nd floor / balcony), search IN REVERSE
             # from the tiny upper floor down the stairs to the player, then reverse waypoints!
@@ -1718,7 +1859,7 @@ class ClosedLoopController:
                 return st0, pts0[1:], nodes0, rev
             return st0, [], nodes0, rev
 
-        if start_d3 >= 10.0 and (abs(gy - t_init["y"]) >= 2.2 or not t_init.get("losClear", False)):
+        if (not custom_wp_active) and start_d3 >= 10.0 and (abs(gy - t_init["y"]) >= 2.2 or not t_init.get("losClear", False)):
             nav_queried = True
             st, wps, nodes, is_rev = _query_walk_nav(t_init["x"], t_init["y"], t_init["z"])
             if st == "ok" and wps:
@@ -1727,6 +1868,10 @@ class ClosedLoopController:
                 log(f"  [WALK NAV] 3D贴地A*{tag}寻路成功 ({nodes} nodes -> {len(waypoints)} 拐点)")
             else:
                 log(f"  [WALK NAV] 3D贴地A*未命中 (rev={is_rev}, status={st}, nodes={nodes})，回退直走避障")
+            last_prog_t = time.time()
+            t_after_nav = read_telem()
+            if t_after_nav:
+                last_prog_pos = (t_after_nav["x"], t_after_nav["y"], t_after_nav["z"])
         try:
             while time.time() - t_start < timeout_sec:
                 if is_stop_pressed():
@@ -1754,8 +1899,15 @@ class ClosedLoopController:
                 # Advance waypoint queue if active
                 while len(waypoints) > 1:
                     wx, wy, wz = waypoints[0]
-                    if math.hypot(wx - px, wz - pz) <= 1.85 and abs(wy - (py + 1.1)) <= 2.2:
-                        waypoints.pop(0)
+                    wp_r = custom_wp_arrive_r if custom_wp_active else 1.85
+                    wp_dy = 3.0 if custom_wp_active else 2.2
+                    ref_y = py if custom_wp_active else (py + 1.1)
+                    if math.hypot(wx - px, wz - pz) <= wp_r and abs(wy - ref_y) <= wp_dy:
+                        popped = waypoints.pop(0)
+                        if custom_wp_active:
+                            log(f"  [CUSTOM WP] 已到达步行小节点 {popped}，剩余 {len(waypoints) - 1} 个节点")
+                            if len(waypoints) <= 1:
+                                custom_wp_active = False
                     else:
                         break
                 ax, ay, az = waypoints[0] if waypoints else (gx, gy, gz)
@@ -1779,12 +1931,12 @@ class ClosedLoopController:
                 if cliff_ahead:
                     bias = 70.0 if rays["FR"] >= rays["FL"] else -70.0
                     dodges += 1
-                elif waypoints:
+                elif waypoints and (not custom_wp_active):
                     # Following floor-snapped A* stairs/corridor: only dodge very close obstacles so we don't steer off stairs
                     if rays["F"] <= 3.2 and math.hypot(dx, dz) > 2.2:
                         bias = 35.0 if rays["FR"] >= rays["FL"] else -35.0
                         dodges += 1
-                else:
+                elif not waypoints:
                     if rays["F"] <= 7.0:
                         bias = 55.0 if rays["FR"] >= rays["FL"] else -55.0
                         dodges += 1
@@ -1796,20 +1948,32 @@ class ClosedLoopController:
                         dodges += 1
 
                 err = wrap_deg(desired + bias - t["yaw"])
+                wp_d2d = math.hypot(dx, dz)
+                max_move_err = 28.0 if custom_wp_active else 60.0
                 if abs(err) > 3.5:
-                    move_mouse_rel(max(-60.0, min(60.0, err * self.px_per_deg * 0.55)), 0)
-                self.hold("forward", (not cliff_ahead) and abs(err) < 60.0)
+                    turn_cap = 140.0 if (custom_wp_active and abs(err) >= max_move_err) else 60.0
+                    move_mouse_rel(max(-turn_cap, min(turn_cap, err * self.px_per_deg * 0.55)), 0)
+                can_move_fwd = (not cliff_ahead) and (abs(err) < max_move_err)
+                # Precision slow-walk (pulsed W) only on narrow/steep custom routes (arrive_r <= 1.8)
+                slow_precision = custom_wp_active and (custom_wp_arrive_r <= 1.8) and (abs(dy) >= 0.65 or wp_d2d <= 2.6)
+                if can_move_fwd and slow_precision:
+                    self.hold("forward", True)
+                    time.sleep(0.14)
+                    self.hold("forward", False)
+                else:
+                    self.hold("forward", can_move_fwd)
 
                 now = time.time()
                 if (not waypoints) and (dy > 0.6 or rays["F"] <= 7.0) and (now - last_jump_t >= 1.1):
                     tap_key("ascend", 0.09)  # Space to jump over curbs/stairs/fences
                     last_jump_t = now
 
-                if now - last_prog_t >= 1.8:
+                stuck_interval = 2.8 if slow_precision else 1.8
+                if now - last_prog_t >= stuck_interval:
                     moved = math.dist((px, py, pz), last_prog_pos)
                     if moved < 1.2:
                         escapes += 1
-                        if escapes in (2, 4):
+                        if (not custom_wp_active) and escapes in (2, 4):
                             nav_queried = True
                             self.release_all()
                             st, wps, nodes, is_rev = _query_walk_nav(px, py, pz)
@@ -1821,12 +1985,20 @@ class ClosedLoopController:
                                     last_prog_pos = (t_a["x"], t_a["y"], t_a["z"])
                                 last_prog_t = time.time()
                                 continue
-                        turn_dir = 1.0 if rays["FR"] >= rays["FL"] else -1.0
-                        log(f"  [WALK STUCK #{escapes}] back + turn({turn_dir*85:+.0f}) + jump | rays={rays}")
-                        self.release_all()
-                        self.hold("back", True); time.sleep(0.75); self.hold("back", False)
-                        self.turn_by_deg(turn_dir * 85.0, steps=6)
-                        self.hold("forward", True); tap_key("ascend", 0.09); time.sleep(0.85); self.hold("forward", False)
+                        if custom_wp_active:
+                            # Safe recovery on verified narrow village paths/stairs: NEVER turn 85 deg or jump over railings!
+                            strafe_key = "right" if rays["FR"] >= rays["FL"] else "left"
+                            log(f"  [WALK STUCK #{escapes}] safe-nudge back + strafe({strafe_key}, no jump) | rays={rays}")
+                            self.release_all()
+                            self.hold("back", True); time.sleep(0.35); self.hold("back", False)
+                            self.hold(strafe_key, True); time.sleep(0.38); self.hold(strafe_key, False)
+                        else:
+                            turn_dir = 1.0 if rays["FR"] >= rays["FL"] else -1.0
+                            log(f"  [WALK STUCK #{escapes}] back + turn({turn_dir*85:+.0f}) + jump | rays={rays}")
+                            self.release_all()
+                            self.hold("back", True); time.sleep(0.75); self.hold("back", False)
+                            self.turn_by_deg(turn_dir * 85.0, steps=6)
+                            self.hold("forward", True); tap_key("ascend", 0.09); time.sleep(0.85); self.hold("forward", False)
                     t_a = read_telem()
                     if t_a:
                         last_prog_pos = (t_a["x"], t_a["y"], t_a["z"])
@@ -1837,6 +2009,7 @@ class ClosedLoopController:
             self.release_all()
 
     def fly_to(self, label, goal_xyz, cruise_y=None, timeout_sec=32.0):
+        self.ensure_gameplay_ui_clear("PRE_FLY")
         gx, gy, gz = goal_xyz
         write_target(f"{gx:.2f},{gy:.2f},{gz:.2f}")
         time.sleep(0.18)
@@ -1889,11 +2062,24 @@ class ClosedLoopController:
         wall_streak = 0              # consecutive unconfirmed escapes against the same obstacle
         last_active_wp = None
 
-        # Bidirectional 3D Find-Sky Waypoint Queues (v1.3.0)
+        # Bidirectional 3D Find-Sky Waypoint Queues (v1.3.0) + Custom Via-Waypoints (v1.3.1)
         exit_wps = []          # waypoints to fly OUT of current cave/overhang to open sky
         entry_wps = []         # reversed waypoints to fly FROM open sky INTO target cave/roof
         entry_queried = False
         entry_sky_phase = False  # True while flying to entry_wps[0] (the sky anchor above cave mouth)
+        custom_wp_active = False
+        custom_wp_arrive_r = 5.5
+
+        c_wps, c_arr_r, c_note = match_custom_waypoints(t_init.get("worldId"), label, goal_xyz)
+        if c_wps:
+            entry_wps = list(c_wps) + [(gx, gy + 1.5, gz)]
+            entry_queried = True
+            entry_sky_phase = True
+            custom_wp_active = True
+            custom_wp_arrive_r = float(c_arr_r) if c_arr_r else 5.5
+            cur_timeout += 15.0 * len(c_wps)
+            note_s = f" | {c_note}" if c_note else ""
+            log(f"  [CUSTOM WP] 命中飞行手工必经节点 ({len(c_wps)} 个{note_s}): {c_wps}")
 
         # Phase 0 (EXIT): If starting under a cave/roof/overhang with no direct LOS to goal, find sky first!
         if (not t_init.get("playerSkyClear", True)) and (not t_init.get("losClear", False)) and start_d3 >= 16.0:
@@ -1997,15 +2183,20 @@ class ClosedLoopController:
                         if not exit_wps:
                             log("  [NAV EXIT] 完成所有出洞拐点，切回主航线")
                 if (not exit_wps) and entry_wps:
-                    if los_clear and d3d_g <= 20.0:
+                    if (not custom_wp_active) and los_clear and d3d_g <= 20.0:
                         entry_wps.clear()
                         entry_sky_phase = False
                     else:
-                        arr_r = 5.5 if entry_sky_phase else 4.2
+                        arr_r = custom_wp_arrive_r if custom_wp_active else (5.5 if entry_sky_phase else 4.2)
                         while len(entry_wps) > 1 and math.dist((px, py, pz), entry_wps[0]) <= arr_r:
-                            entry_wps.pop(0)
+                            popped = entry_wps.pop(0)
+                            if custom_wp_active:
+                                log(f"  [CUSTOM WP] 已到达飞行小节点 {popped}，剩余 {len(entry_wps) - 1} 个节点")
+                                if len(entry_wps) <= 1:
+                                    custom_wp_active = False
                             entry_sky_phase = False
-                            arr_r = 4.2
+                            if not custom_wp_active:
+                                arr_r = 4.2
 
                 if exit_wps:
                     ax, ay, az = exit_wps[0]
@@ -2120,7 +2311,8 @@ class ClosedLoopController:
                     or (y_err > 12.0 and rays["F"] <= 14.0 and rays["UP"] >= 14.0)
                     or (not los_clear and y_err > 20.0 and rays["UP"] >= 20.0)
                 )
-                need_vert_land = (not in_tunnel_wp) and (d2d < 10.0 and abs(y_err) > 3.2)
+                blocked_underfoot = (rays["DN"] <= 3.5 and py > ay + 5.0)
+                need_vert_land = (not in_tunnel_wp) and (not blocked_underfoot) and (d2d < 10.0 and abs(y_err) > 3.2)
                 self.hold("forward", abs(yaw_err) < 55.0 and not need_vert_climb and not need_vert_land)
 
                 if rays["UP"] <= 7.0 and rays["FL"] <= 7.0 and rays["FR"] <= 7.0 and rays["DN"] >= 7.0:
@@ -2343,6 +2535,11 @@ class ClosedLoopController:
 
         def select_chest_option():
             nonlocal scrolled, last_inter
+            def _sel_state(inter_obj):
+                its = inter_obj.get("items", []) if inter_obj else []
+                s_idx = next((i for i, it in enumerate(its) if it.get("s")), -1)
+                return (s_idx, len(its))
+
             t = read_telem()
             if not t:
                 return False
@@ -2358,7 +2555,7 @@ class ClosedLoopController:
             first_dir = 120 if (chest_idx >= 0 and sel_idx >= 0 and chest_idx < sel_idx) else -120
             for wheel_delta in (first_dir, -first_dir):
                 for _ in range(n_opts):
-                    prev_sel = last_inter.get("selected", "")
+                    prev_state = _sel_state(last_inter)
                     scroll_wheel(wheel_delta)
                     scrolled += 1
                     time.sleep(0.24)
@@ -2367,7 +2564,7 @@ class ClosedLoopController:
                         last_inter = t.get("interact", {})
                         if is_chest_selected(last_inter):
                             return True
-                        if not has_chest_prompt(last_inter) or last_inter.get("selected", "") == prev_sel:
+                        if not has_chest_prompt(last_inter) or _sel_state(last_inter) == prev_state:
                             break
             return False
 
@@ -2394,6 +2591,7 @@ class ClosedLoopController:
             return None
 
         try:
+            wait_brake(0.45)  # bleed off cruise momentum before nudging (prevents sliding off narrow roofs)
             max_rounds = 3 if (allow_open and not is_mimic) else 1
             for rnd in range(1, max_rounds + 1):
                 if is_stop_pressed():
@@ -2904,6 +3102,7 @@ if __name__ == "__main__":
     ap.add_argument("--sample-per-region", type=int, default=0, help="抽样测试模式：每张图随机抽 N 个点（含对应传送点）跑测跨图与寻路，0=正常全跑")
     ap.add_argument("--eggs", action="store_true", help="奇波蛋自动拾取模式（动态读取雷达 live_eggs.json，主动下坐骑短按 F 拾取并关闭获得弹窗，3次失败自动跳过）")
     ap.add_argument("--egg-tiers", type=str, default="radar", help="捡蛋筛选方式: radar(跟随游戏内雷达当前勾选,默认) 或逗号分隔 r4,rare,elem,normal / all")
+    ap.add_argument("--no-retry-missed", action="store_true", help="关闭开箱/捡蛋结束后的自动补漏一轮（默认开启）")
 
     interactive_mode = (len(sys.argv) == 1)
     if interactive_mode:
@@ -2911,10 +3110,10 @@ if __name__ == "__main__":
             params = "" if IS_FROZEN else f'"{os.path.abspath(__file__)}"'
             ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, EXE_DIR, 1)
             sys.exit(0)
-        os.system("title ChestRunner v1.3.0")
+        os.system("title ChestRunner v1.3.2")
         print("========================================================")
-        print("  蓝色星原：旅谣 自动日常宝箱工具 v1.3.0")
-        print("  零写内存｜配合 world.radar.beta v1.3.0+")
+        print("  蓝色星原：旅谣 自动日常宝箱工具 v1.3.2")
+        print("  零写内存｜配合 world.radar.beta v1.3.0+｜默认自动补漏1次")
         print("  推荐 1 号位放置飞行坐骑：森彩灵蝶 / 怯影之翼")
         print("========================================================")
         print()
@@ -3034,10 +3233,14 @@ if __name__ == "__main__":
     reg_str = ("三图全选(山谷+弗利斯+夏露露村)" if is_all3 else "双图全选(山谷+弗利斯)") if is_all_regions else (f"{region_cfg['name']}(W{region_cfg['world_id']})" if region_cfg else (args.plan or "DEFAULT_TEST"))
     is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
     run_t0 = time.time()
+    auto_retry_enabled = bool((args.open_chests or args.eggs) and (args.sample_per_region <= 0) and (not args.no_retry_missed))
     stats = {
         "region": reg_str,
         "mode": mode_str,
         "radar_only": bool(args.radar_only),
+        "auto_retry": auto_retry_enabled,
+        "retry_pass": False,
+        "retry_recovered": 0,
         "tp_ok": 0, "tp_fail": 0,
         "fly_ok": 0, "fly_fail": 0,
         "opened_real": 0, "open_fail": 0,
@@ -3046,7 +3249,7 @@ if __name__ == "__main__":
         "stopped_by_hotkey": False,
     }
     hud = None
-    log(f"=== ChestRunner v1.3.0 Start (Admin={is_admin}, region={reg_str}, mode={mode_str}, radar_only={args.radar_only}, mount_slot={args.mount_slot}, stop_key={stop_key_name}, log_retain_days={args.log_retain_days}, pruned={pruned_cnt}) ===")
+    log(f"=== ChestRunner v1.3.2 Start (Admin={is_admin}, region={reg_str}, mode={mode_str}, radar_only={args.radar_only}, auto_retry={auto_retry_enabled}, mount_slot={args.mount_slot}, stop_key={stop_key_name}, log_retain_days={args.log_retain_days}, pruned={pruned_cnt}) ===")
     log(f"[LOGS] text={run_log} | jsonl={out_jsonl}")
     try:
         t_flag_ts = time.time()
@@ -3103,18 +3306,30 @@ if __name__ == "__main__":
             region_queue = [{"key": "default", "name": "默认测试", "world_id": None, "plan": None, "exclude_ids": set()}]
 
         calibrated = False
-        for r_idx, r_cfg in enumerate(region_queue, 1):
-            if is_stop_pressed():
+        pass_queue = [(1, r) for r in region_queue]
+        missed_regions = []
+        missed_region_keys = set()
+        retry_scheduled = False
+        r_idx = 0
+        while pass_queue:
+            pass_num, r_cfg = pass_queue.pop(0)
+            r_idx += 1
+            is_retry_pass = (pass_num >= 2)
+            hud_prefix = "[补漏] " if is_retry_pass else ""
+            reg_fail_before = stats["fly_fail"] + stats["open_fail"] + stats["eggs_skipped"]
+            if stats["stopped_by_hotkey"] or is_stop_pressed():
                 stats["stopped_by_hotkey"] = True
                 log(f"Stopped by {stop_key_name}")
                 break
+            if is_retry_pass:
+                log(f"--- [AUTO RETRY] 开始补漏区域【{r_cfg['name']}】---")
 
             # Ensure player is in target worldId
             t_cur_w = read_telem()
             cur_wid = t_cur_w.get("worldId") if t_cur_w else None
             if r_cfg["world_id"] and cur_wid != r_cfg["world_id"]:
                 if hud:
-                    hud.update(f"正在自动切图至【{r_cfg['name']}】...")
+                    hud.update(f"{hud_prefix}正在自动切图至【{r_cfg['name']}】...")
                 auto_ok = False
                 for sw_try in range(2):
                     if is_stop_pressed():
@@ -3207,16 +3422,17 @@ if __name__ == "__main__":
                         plan.append(fly_st)
                     log(f"[SAMPLE TEST] {r_cfg['name']} 随机抽样 {len(picked)} 个点: {[p[1][1] for p in picked]}")
                 else:
+                    eff_radar_only = True if is_retry_pass else bool(args.radar_only)
                     live_init = read_live_chests()
-                    if args.radar_only and r_cfg["world_id"] and live_init.get("worldId") != r_cfg["world_id"]:
+                    if eff_radar_only and r_cfg["world_id"] and live_init.get("worldId") != r_cfg["world_id"]:
                         for _ in range(15):
                             time.sleep(0.25)
                             live_init = read_live_chests()
                             if live_init.get("worldId") == r_cfg["world_id"]:
                                 break
-                    use_radar = bool(args.radar_only and live_init.get("items"))
-                    if args.radar_only and not use_radar:
-                        log(f"[RADAR FILTER] {r_cfg['name']} 未检测到今日刷新宝箱，跳过该区域。")
+                    use_radar = bool(eff_radar_only and live_init.get("items"))
+                    if eff_radar_only and not use_radar:
+                        log(f"[RADAR FILTER] {r_cfg['name']} 未检测到{'剩余' if is_retry_pass else '今日刷新'}宝箱，跳过该区域。")
                         plan = []
                     else:
                         plan, pmeta = load_plan_steps(
@@ -3226,9 +3442,10 @@ if __name__ == "__main__":
                             live_data=live_init,
                             include_mimic_in_radar=(not args.open_chests),
                         )
-                        stats["skipped_mimic"] += pmeta.get("skipped_mimic", 0)
+                        if not is_retry_pass:
+                            stats["skipped_mimic"] += pmeta.get("skipped_mimic", 0)
                         if use_radar:
-                            log(f"[RADAR FILTER] {r_cfg['name']} 已精简路线: {pmeta.get('kept_tp',0)} 个传送点 + {pmeta.get('kept_fly',0)} 个真宝箱 (已自动跳过 {pmeta.get('skipped_mimic',0)} 个宝箱怪)")
+                            log(f"[RADAR FILTER] {'[补漏] ' if is_retry_pass else ''}{r_cfg['name']} 已精简路线: {pmeta.get('kept_tp',0)} 个传送点 + {pmeta.get('kept_fly',0)} 个真宝箱 (已自动跳过 {pmeta.get('skipped_mimic',0)} 个宝箱怪)")
                         else:
                             log(f"[PLAN] {r_cfg['name']} 全点位路线加载完成: 共 {len(plan)} 步 ({pmeta.get('kept_fly',0)} 个飞行点)")
             else:
@@ -3247,22 +3464,32 @@ if __name__ == "__main__":
                 if kind == "TP":
                     skip_until_next_tp = False
                     if hud:
-                        hud.update(f"{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) 传送:{label} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
+                        hud.update(f"{hud_prefix}{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) 传送:{label} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
                     t0 = time.time()
-                    try:
-                        ok = ctrl.teleport_to(label, xyz, icon_xyz=icon_xyz)
-                    except Exception as e:
-                        log(f"[ERR] TP step {idx} ({label}) exception: {e}\n{traceback.format_exc()}")
+                    ok = False
+                    for tp_try in range(2):
+                        if is_stop_pressed():
+                            break
+                        if tp_try > 0:
+                            log(f"[TP] 传送至 {label} 首次未成功，清场后自动重试一次...")
+                            ctrl.ensure_gameplay_ui_clear("TP_RETRY")
+                            time.sleep(0.55)
                         try:
-                            ctrl.release_all()
-                        except Exception:
-                            pass
-                        ok = False
+                            ok = ctrl.teleport_to(label, xyz, icon_xyz=icon_xyz)
+                        except Exception as e:
+                            log(f"[ERR] TP step {idx} ({label}) exception: {e}\n{traceback.format_exc()}")
+                            try:
+                                ctrl.release_all()
+                            except Exception:
+                                pass
+                            ok = False
+                        if ok:
+                            break
                     if ok: stats["tp_ok"] += 1
                     else: stats["tp_fail"] += 1
-                    record_out({"region": r_cfg["name"], "step": idx, "kind": "TP", "label": label, "ok": ok, "elapsed": round(time.time() - t0, 2)})
+                    record_out({"region": r_cfg["name"], "pass": pass_num, "step": idx, "kind": "TP", "label": label, "ok": ok, "elapsed": round(time.time() - t0, 2)})
                     if not ok:
-                        log(f"[WARN] TP to {label} failed, skipping cluster until next TP.")
+                        log(f"[WARN] TP to {label} failed after retry, skipping cluster until next TP.")
                         skip_until_next_tp = True
                 else:
                     done_fly_in_reg += 1
@@ -3287,7 +3514,7 @@ if __name__ == "__main__":
                         if d_from_tp + 90.0 < est_d:
                             log(f"[SMART TP] 目标 {label} 直飞需 {est_d:.0f}m -> 先传至最近传送点【{best_tp[0]}】(传后仅 {d_from_tp:.0f}m)")
                             if hud:
-                                hud.update(f"{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) 就近传送:{best_tp[0]} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
+                                hud.update(f"{hud_prefix}{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) 就近传送:{best_tp[0]} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
                             tp_ok = ctrl.teleport_to(best_tp[0], best_tp[1], icon_xyz=best_tp[2])
                             if tp_ok:
                                 stats["tp_ok"] += 1
@@ -3296,7 +3523,7 @@ if __name__ == "__main__":
                             else:
                                 stats["tp_fail"] += 1
                     if hud:
-                        hud.update(f"{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) {label} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
+                        hud.update(f"{hud_prefix}{r_cfg['name']} ({done_fly_in_reg}/{total_fly_in_reg}) {label} | " + (f"已捡蛋:{stats['eggs_picked']}" if args.eggs else f"已开:{stats['opened_real']}"))
                     to_sec = max(45.0, min(95.0, est_d / 4.2 + 25.0))
                     # For EGG mode: if already on foot and next egg is close (<25m) with small dy (<4m), walk directly!
                     use_ground_chain = False
@@ -3325,6 +3552,7 @@ if __name__ == "__main__":
                                 pass
                             res = {"ok": False, "reason": f"EXCEPTION:{type(e).__name__}", "label": label}
                     res["region"] = r_cfg["name"]
+                    res["pass"] = pass_num
                     res["step"] = idx
                     res["kind"] = kind
                     if res.get("ok"):
@@ -3334,6 +3562,8 @@ if __name__ == "__main__":
                             res.update(einfo)
                             if einfo.get("picked"):
                                 stats["eggs_picked"] += 1
+                                if is_retry_pass:
+                                    stats["retry_recovered"] += 1
                             else:
                                 stats["eggs_skipped"] += 1
                         elif args.open_chests or args.verify_interact:
@@ -3343,7 +3573,8 @@ if __name__ == "__main__":
                                 is_mimic = (hit.get("cat") == "chest_mimic")
                                 res["live_id"] = hit.get("id")
                                 if args.open_chests and is_mimic:
-                                    stats["skipped_mimic"] += 1
+                                    if not is_retry_pass:
+                                        stats["skipped_mimic"] += 1
                                     res.update({"spawned": True, "is_mimic": True, "opened": False, "action": "SKIP_MIMIC"})
                                     log(f"  [MIMIC SKIP] {label} 检测到宝箱怪 (id={hit.get('id')})，严格跳过不交互")
                                 else:
@@ -3358,6 +3589,8 @@ if __name__ == "__main__":
                                     if args.open_chests and not is_mimic:
                                         if vinfo.get("opened"):
                                             stats["opened_real"] += 1
+                                            if is_retry_pass:
+                                                stats["retry_recovered"] += 1
                                         else:
                                             stats["open_fail"] += 1
                             else:
@@ -3373,6 +3606,25 @@ if __name__ == "__main__":
                         stats["stopped_by_hotkey"] = True
                         break
                     time.sleep(0.35)
+
+            reg_fail_after = stats["fly_fail"] + stats["open_fail"] + stats["eggs_skipped"]
+            if (not is_retry_pass) and (reg_fail_after > reg_fail_before):
+                rk = (r_cfg.get("key"), r_cfg.get("name"))
+                if rk not in missed_region_keys:
+                    missed_region_keys.add(rk)
+                    missed_regions.append(r_cfg)
+
+            if (not pass_queue) and (not retry_scheduled) and auto_retry_enabled and missed_regions and (not stats["stopped_by_hotkey"]) and (not is_stop_pressed()):
+                retry_scheduled = True
+                stats["retry_pass"] = True
+                t_ret_w = read_telem()
+                cur_ret_wid = t_ret_w.get("worldId") if t_ret_w else None
+                cur_first_m = [r for r in missed_regions if r.get("world_id") == cur_ret_wid]
+                others_m = [r for r in missed_regions if r.get("world_id") != cur_ret_wid]
+                ordered_missed = cur_first_m + others_m
+                log(f"=== [AUTO RETRY] 主流程检测到遗漏区域 ({' -> '.join(r['name'] for r in ordered_missed)})，启动自动补漏（仅补实时雷达剩余目标，最多 1 轮）... ===")
+                for mr in ordered_missed:
+                    pass_queue.append((2, mr))
     except Exception as e:
         log(f"[FATAL] Unhandled exception in main loop: {e}\n{traceback.format_exc()}")
         try:
@@ -3388,9 +3640,9 @@ if __name__ == "__main__":
             except Exception:
                 pass
         total_sec = round(time.time() - run_t0, 1)
-        log(f"=== RUN SUMMARY | 区域={stats['region']} | 模式={stats['mode']} | 耗时={total_sec}s ({total_sec/60:.1f}m) | 传送={stats['tp_ok']}/{stats['tp_ok']+stats['tp_fail']} | 抵达={stats['fly_ok']}/{stats['fly_ok']+stats['fly_fail']} | 已开真宝箱={stats['opened_real']} | 开箱失败={stats['open_fail']} | 已捡蛋={stats['eggs_picked']} | 跳过蛋={stats['eggs_skipped']} | 跳过宝箱怪={stats['skipped_mimic']} | 无箱点位={stats['unspawned']} | 急停({stop_key_name})={stats['stopped_by_hotkey']} ===")
+        log(f"=== RUN SUMMARY | 区域={stats['region']} | 模式={stats['mode']} | 耗时={total_sec}s ({total_sec/60:.1f}m) | 传送={stats['tp_ok']}/{stats['tp_ok']+stats['tp_fail']} | 抵达={stats['fly_ok']}/{stats['fly_ok']+stats['fly_fail']} | 已开真宝箱={stats['opened_real']} | 开箱失败={stats['open_fail']} | 已捡蛋={stats['eggs_picked']} | 跳过蛋={stats['eggs_skipped']} | 自动补漏={'是(恢复' + str(stats['retry_recovered']) + ')' if stats['retry_pass'] else '未触发'} | 跳过宝箱怪={stats['skipped_mimic']} | 无箱点位={stats['unspawned']} | 急停({stop_key_name})={stats['stopped_by_hotkey']} ===")
         log(f"=== 日志已保存: {run_log} ===")
-        log("=== ChestRunner v1.3.0 Exit ===")
+        log("=== ChestRunner v1.3.2 Exit ===")
         if interactive_mode:
             minimize_own_console(restore=True)
             try:
